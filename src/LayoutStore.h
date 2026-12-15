@@ -1,0 +1,63 @@
+#pragma once
+
+#include <windows.h>
+
+#include <string>
+#include <vector>
+
+struct GridCell {
+    std::wstring id;
+    std::wstring name;
+    std::wstring folder;
+    RECT rect{ 0, 0, 420, 300 };
+    bool locked = false;
+    std::wstring parentId;
+    bool collapsed = true;
+    bool folded = false;
+};
+
+class LayoutStore {
+public:
+    LayoutStore();
+
+    bool Load();
+    bool Save() const;
+
+    std::wstring RootPath() const { return root_; }
+    std::wstring LayoutPath() const { return layoutPath_; }
+    COLORREF BorderStart() const { return borderStart_; }
+    COLORREF BorderEnd() const { return borderEnd_; }
+    bool BorderStartTransparent() const { return borderStartTransparent_; }
+    bool BorderEndTransparent() const { return borderEndTransparent_; }
+    void SetBorderColors(COLORREF start, COLORREF end, bool startTransparent, bool endTransparent) {
+        borderStart_ = start;
+        borderEnd_ = end;
+        borderStartTransparent_ = startTransparent;
+        borderEndTransparent_ = endTransparent;
+    }
+
+    GridCell* Find(const std::wstring& id);
+    const GridCell* Find(const std::wstring& id) const;
+
+    bool CreateCell(GridCell& cell, const std::wstring& parentId = L"");
+    bool RenameCell(const std::wstring& id, const std::wstring& newName, std::wstring& error);
+    bool DeleteCells(const std::vector<std::wstring>& ids, bool removeEmptyFolders);
+
+    static std::wstring NewId();
+    static std::wstring UniqueFolderName(const std::wstring& root, const std::wstring& name);
+    static bool IsValidName(const std::wstring& name);
+    std::wstring NextCellName(const std::wstring& base) const;
+
+private:
+    std::wstring root_;
+    std::wstring layoutPath_;
+    COLORREF borderStart_ = RGB(255, 200, 222);
+    COLORREF borderEnd_ = RGB(246, 162, 198);
+    bool borderStartTransparent_ = false;
+    bool borderEndTransparent_ = false;
+    std::vector<GridCell> cells_;
+
+public:
+    std::vector<GridCell>& Cells() { return cells_; }
+    const std::vector<GridCell>& Cells() const { return cells_; }
+};
