@@ -5,6 +5,21 @@
 #include <string>
 #include <vector>
 
+enum class CellViewMode {
+    LargeIcon = 0,
+    MediumIcon = 1,
+    SmallIcon = 2,
+    List = 3,
+    Details = 4
+};
+
+enum class CellSortMode {
+    Name = 0,
+    ModifiedDate = 1,
+    Type = 2,
+    Size = 3
+};
+
 struct GridCell {
     std::wstring id;
     std::wstring name;
@@ -14,6 +29,10 @@ struct GridCell {
     std::wstring parentId;
     bool collapsed = true;
     bool folded = false;
+    CellViewMode viewMode = CellViewMode::SmallIcon;
+    CellSortMode sortMode = CellSortMode::Name;
+    bool sortAscending = true;
+    int sidebarWidth = 0;
 };
 
 class LayoutStore {

@@ -2,6 +2,8 @@
 #include "resource.h"
 
 #include <commdlg.h>
+#include <commctrl.h>
+#include <commoncontrols.h>
 #include <gdiplus.h>
 #include <oleidl.h>
 #include <shlobj.h>
@@ -22,6 +24,7 @@ constexpr UINT WM_TRAY_CALLBACK = WM_APP + 2;
 constexpr UINT WM_BEGIN_FILE_DRAG = WM_APP + 3;
 constexpr UINT WM_CLEAR_SELECTION = WM_APP + 4;
 constexpr UINT WM_CANCEL_DRAW = WM_APP + 5;
+constexpr UINT WM_FINISH_RENAME = WM_APP + 6;
 constexpr UINT_PTR TIMER_STARTUP = 1;
 constexpr UINT_PTR TIMER_REFRESH = 2;
 constexpr int IDC_NAME_EDIT = 1001;
@@ -46,6 +49,18 @@ enum Command {
     CMD_SHOW_HIDE,
     CMD_OPEN_ROOT,
     CMD_STARTUP,
+    CMD_VIEW_LARGE,
+    CMD_VIEW_MEDIUM,
+    CMD_VIEW_SMALL,
+    CMD_VIEW_LIST,
+    CMD_VIEW_DETAILS,
+    CMD_SORT_NAME,
+    CMD_SORT_DATE,
+    CMD_SORT_TYPE,
+    CMD_SORT_SIZE,
+    CMD_SORT_ASCENDING,
+    CMD_SORT_DESCENDING,
+    CMD_REFRESH,
     CMD_EXIT
 };
 
@@ -147,6 +162,146 @@ void AddRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float
     path.CloseFigure();
 }
 
+struct GridLayout {
+    int itemWidth;
+    int itemHeight;
+    int iconSize;
+    int iconTop;
+    int textTop;
+    int textHeight;
+};
+
+GridLayout GridLayoutFor(CellViewMode mode) {
+    switch (mode) {
+    case CellViewMode::LargeIcon: return { 104, 104, 64, 4, 70, 28 };
+    case CellViewMode::MediumIcon: return { 88, 86, 48, 2, 53, 28 };
+    case CellViewMode::SmallIcon:
+    default: return { 76, 70, 32, 0, 35, 28 };
+    }
+}
+
+int TextPixelWidth(const std::wstring& text, int pixelHeight) {
+    static HDC dc = GetDC(nullptr);
+    static HFONT font = nullptr;
+    static int cachedHeight = 0;
+    if (!dc) dc = GetDC(nullptr);
+    if (!dc) return 0;
+    if (!font || cachedHeight != pixelHeight) {
+        if (font) DeleteObject(font);
+        font = CreateFontW(-pixelHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        cachedHeight = pixelHeight;
+    }
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    SIZE size{};
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
+    SelectObject(dc, oldFont);
+    return size.cx;
+}
+
+int FileIconSize(CellViewMode mode) {
+    switch (mode) {
+    case CellViewMode::LargeIcon: return 64;
+    case CellViewMode::MediumIcon: return 48;
+    case CellViewMode::List:
+    case CellViewMode::Details: return 16;
+    case CellViewMode::SmallIcon:
+    default: return 32;
+    }
+}
+
+struct DetailsColumns {
+    int nameLeft;
+    int nameWidth;
+    int sizeLeft;
+    int sizeWidth;
+    int dateLeft;
+    int dateWidth;
+};
+
+DetailsColumns DetailsLayout(const RECT& area) {
+    int width = static_cast<int>(area.right - area.left);
+    int sizeWidth = width >= 220 ? 72 : 0;
+    int dateWidth = width >= 360 ? 124 : 0;
+    int nameWidth = width - sizeWidth - dateWidth;
+    if (nameWidth < 90) {
+        sizeWidth = 0;
+        dateWidth = 0;
+        nameWidth = width;
+    }
+    DetailsColumns columns{};
+    columns.nameLeft = static_cast<int>(area.left) + 26;
+    columns.nameWidth = (std::max)(40, nameWidth - 30);
+    columns.sizeLeft = static_cast<int>(area.right) - dateWidth - sizeWidth;
+    columns.sizeWidth = sizeWidth;
+    columns.dateLeft = static_cast<int>(area.right) - dateWidth;
+    columns.dateWidth = dateWidth;
+    return columns;
+}
+
+std::wstring FormatFileSize(ULONGLONG bytes) {
+    wchar_t buffer[64]{};
+    if (bytes < 1024) {
+        swprintf_s(buffer, L"%I64u 字节", bytes);
+        return buffer;
+    }
+    double value = static_cast<double>(bytes);
+    const wchar_t* units[] = { L"KB", L"MB", L"GB", L"TB" };
+    int unit = -1;
+    do {
+        value /= 1024.0;
+        ++unit;
+    } while (value >= 1024.0 && unit < 3);
+    swprintf_s(buffer, L"%.1f %s", value, units[unit]);
+    return buffer;
+}
+
+std::wstring FormatFileDate(const FILETIME& fileTime) {
+    FILETIME local{};
+    SYSTEMTIME time{};
+    if (!FileTimeToLocalFileTime(&fileTime, &local) || !FileTimeToSystemTime(&local, &time)) return {};
+    wchar_t buffer[32]{};
+    swprintf_s(buffer, L"%04u-%02u-%02u %02u:%02u", time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute);
+    return buffer;
+}
+
+Gdiplus::Bitmap* LoadShellIcon(const std::wstring& path, int size) {
+    HICON icon = nullptr;
+    if (size <= 16 || size == 32) {
+        SHFILEINFOW info{};
+        UINT flags = SHGFI_ICON | (size <= 16 ? SHGFI_SMALLICON : SHGFI_LARGEICON);
+        if (SHGetFileInfoW(path.c_str(), 0, &info, sizeof(info), flags)) icon = info.hIcon;
+    } else {
+        SHFILEINFOW info{};
+        if (SHGetFileInfoW(path.c_str(), 0, &info, sizeof(info), SHGFI_SYSICONINDEX | SHGFI_LARGEICON)) {
+            IImageList* list = nullptr;
+            int shil = size <= 48 ? SHIL_EXTRALARGE : SHIL_JUMBO;
+            if (SUCCEEDED(SHGetImageList(shil, IID_IImageList, reinterpret_cast<void**>(&list))) && list) {
+                list->GetIcon(info.iIcon, ILD_TRANSPARENT, &icon);
+                list->Release();
+            }
+        }
+    }
+    if (!icon) return nullptr;
+    Gdiplus::Bitmap* source = Gdiplus::Bitmap::FromHICON(icon);
+    DestroyIcon(icon);
+    if (!source) return nullptr;
+    int width = static_cast<int>(source->GetWidth());
+    int height = static_cast<int>(source->GetHeight());
+    if (width == size && height == size) return source;
+    Gdiplus::Bitmap* scaled = new Gdiplus::Bitmap(size, size, PixelFormat32bppPARGB);
+    {
+        Gdiplus::Graphics graphics(scaled);
+        graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        graphics.DrawImage(source, Gdiplus::Rect(0, 0, size, size));
+    }
+    delete source;
+    return scaled;
+}
+
 } // namespace
 
 class DropTarget final : public IDropTarget {
@@ -169,7 +324,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* dataObject, DWORD keyState, POINTL point, DWORD* effect) override {
         auto paths = GetPathsFromDataObject(dataObject);
-        GridCell* cell = app_.CellAtPoint({ point.x, point.y });
+        GridCell* cell = app_.TargetCellAtPoint({ point.x, point.y });
         std::wstring id = cell && app_.CanDrop(paths, cell->id) ? cell->id : std::wstring{};
         app_.SetDropCell(id);
         *effect = id.empty() ? DROPEFFECT_NONE : DROPEFFECT_MOVE;
@@ -177,7 +332,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE DragOver(DWORD keyState, POINTL point, DWORD* effect) override {
-        GridCell* cell = app_.CellAtPoint({ point.x, point.y });
+        GridCell* cell = app_.TargetCellAtPoint({ point.x, point.y });
         std::wstring id = cell && PathIsDirectory(cell->folder) ? cell->id : std::wstring{};
         app_.SetDropCell(id);
         *effect = id.empty() ? DROPEFFECT_NONE : DROPEFFECT_MOVE;
@@ -191,7 +346,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* dataObject, DWORD keyState, POINTL point, DWORD* effect) override {
         auto paths = GetPathsFromDataObject(dataObject);
-        GridCell* cell = app_.CellAtPoint({ point.x, point.y });
+        GridCell* cell = app_.TargetCellAtPoint({ point.x, point.y });
         *effect = DROPEFFECT_NONE;
         if (cell && app_.CanDrop(paths, cell->id)) {
             app_.DropPaths(paths, cell->id);
@@ -469,6 +624,27 @@ void DesktopGrid::Shutdown() {
         KillTimer(window_, TIMER_REFRESH);
     }
     StopAllWatchers();
+    if (renameEdit_) {
+        HWND edit = renameEdit_;
+        renameEdit_ = nullptr;
+        renameCellId_.clear();
+        if (IsWindow(edit)) {
+            if (renameEditProc_) {
+                SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(renameEditProc_));
+                renameEditProc_ = nullptr;
+            }
+            SetWindowLongPtrW(edit, GWLP_USERDATA, 0);
+            DestroyWindow(edit);
+        }
+    }
+    if (renameEditFont_) {
+        DeleteObject(renameEditFont_);
+        renameEditFont_ = nullptr;
+    }
+    if (renameEditBrush_) {
+        DeleteObject(renameEditBrush_);
+        renameEditBrush_ = nullptr;
+    }
     if (window_ && IsWindow(window_)) RevokeDragDrop(window_);
     dropTarget_.reset();
     if (trayAdded_) {
@@ -498,7 +674,15 @@ void DesktopGrid::Shutdown() {
     pendingDragPath_.clear();
     hoverCellId_.clear();
     dropCellId_.clear();
+    activeViews_.clear();
     contextCellId_.clear();
+    contextViewCellId_.clear();
+    contextViewUniform_ = false;
+    menuScroll_.clear();
+    contentScroll_.clear();
+    sidebarDragId_.clear();
+    menuScrollDragId_.clear();
+    contentScrollDragId_.clear();
     selectedCellId_.clear();
     selectedFile_ = static_cast<size_t>(-1);
     drawingCell_ = false;
@@ -712,7 +896,15 @@ void DesktopGrid::RefreshCell(const std::wstring& id) {
         ClearView(id);
         return;
     }
-    std::vector<std::wstring> files;
+    struct Entry {
+        std::wstring path;
+        std::wstring nameLower;
+        std::wstring extensionLower;
+        ULONGLONG size = 0;
+        ULONGLONG writeTime = 0;
+        bool directory = false;
+    };
+    std::vector<Entry> entries;
     std::wstring pattern = cell->folder + L"\\*";
     WIN32_FIND_DATAW data{};
     HANDLE find = FindFirstFileExW(pattern.c_str(), FindExInfoStandard, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
@@ -720,24 +912,58 @@ void DesktopGrid::RefreshCell(const std::wstring& id) {
         do {
             std::wstring name = data.cFileName;
             if (name == L"." || name == L"..") continue;
-            files.push_back(cell->folder + L"\\" + name);
+            Entry entry;
+            entry.path = cell->folder + L"\\" + name;
+            entry.nameLower = LowerCopy(name);
+            entry.directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            entry.size = (static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+            entry.writeTime = (static_cast<ULONGLONG>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+                data.ftLastWriteTime.dwLowDateTime;
+            if (!entry.directory) {
+                size_t dot = name.find_last_of(L'.');
+                if (dot != std::wstring::npos && dot != 0) entry.extensionLower = LowerCopy(name.substr(dot + 1));
+            }
+            entries.push_back(std::move(entry));
         } while (FindNextFileW(find, &data));
         FindClose(find);
     }
-    std::sort(files.begin(), files.end(), [](const std::wstring& left, const std::wstring& right) {
-        return CompareStringOrdinal(LowerCopy(left).c_str(), -1, LowerCopy(right).c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    const CellSortMode sortMode = cell->sortMode;
+    const bool ascending = cell->sortAscending;
+    std::stable_sort(entries.begin(), entries.end(), [&](const Entry& left, const Entry& right) {
+        if (left.directory != right.directory) return left.directory;
+        int compare = 0;
+        if (sortMode == CellSortMode::ModifiedDate) {
+            compare = left.writeTime < right.writeTime ? -1 : (left.writeTime > right.writeTime ? 1 : 0);
+        } else if (sortMode == CellSortMode::Size) {
+            compare = left.size < right.size ? -1 : (left.size > right.size ? 1 : 0);
+        } else if (sortMode == CellSortMode::Type) {
+            int extensionCompare = CompareStringOrdinal(left.extensionLower.c_str(), -1,
+                right.extensionLower.c_str(), -1, TRUE);
+            compare = extensionCompare == CSTR_LESS_THAN ? -1 : (extensionCompare == CSTR_GREATER_THAN ? 1 : 0);
+        }
+        if (compare == 0) {
+            int nameCompare = CompareStringOrdinal(left.nameLower.c_str(), -1, right.nameLower.c_str(), -1, TRUE);
+            compare = nameCompare == CSTR_LESS_THAN ? -1 : (nameCompare == CSTR_GREATER_THAN ? 1 : 0);
+        }
+        if (compare == 0) return false;
+        return ascending ? compare < 0 : compare > 0;
     });
 
     auto view = std::make_unique<CellView>();
-    view->files = std::move(files);
-    for (const auto& path : view->files) {
-        SHFILEINFOW info{};
-        HICON icon = nullptr;
-        SHGetFileInfoW(path.c_str(), 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON);
-        icon = info.hIcon;
-        Gdiplus::Bitmap* bitmap = icon ? Gdiplus::Bitmap::FromHICON(icon) : nullptr;
-        if (icon) DestroyIcon(icon);
-        view->icons.push_back(bitmap);
+    view->files.reserve(entries.size());
+    view->sizes.reserve(entries.size());
+    view->dates.reserve(entries.size());
+    view->listWidths.reserve(entries.size());
+    int iconSize = FileIconSize(cell->viewMode);
+    for (const auto& entry : entries) {
+        view->files.push_back(entry.path);
+        view->sizes.push_back(entry.directory ? std::wstring{} : FormatFileSize(entry.size));
+        FILETIME fileTime{};
+        fileTime.dwLowDateTime = static_cast<DWORD>(entry.writeTime & 0xFFFFFFFFULL);
+        fileTime.dwHighDateTime = static_cast<DWORD>(entry.writeTime >> 32);
+        view->dates.push_back(FormatFileDate(fileTime));
+        view->listWidths.push_back((std::max)(96, TextPixelWidth(FileName(entry.path), 11) + 38));
+        view->icons.push_back(LoadShellIcon(entry.path, iconSize));
     }
     views_[id] = std::move(view);
     if (selectedCellId_ == id && selectedFile_ >= views_[id]->files.size()) selectedFile_ = static_cast<size_t>(-1);
@@ -747,14 +973,50 @@ void DesktopGrid::RefreshAllCells() {
     for (const auto& cell : store_.Cells()) RefreshCell(cell.id);
 }
 
+void DesktopGrid::SetViewMode(const std::wstring& id, CellViewMode mode, bool includeDescendants) {
+    GridCell* cell = store_.Find(id);
+    if (!cell) return;
+    std::vector<std::wstring> ids{ cell->id };
+    if (includeDescendants) CollectDescendants(cell->id, ids);
+    bool changed = false;
+    for (const auto& item : ids) {
+        GridCell* target = store_.Find(item);
+        if (!target || target->viewMode == mode) continue;
+        target->viewMode = mode;
+        RefreshCell(item);
+        changed = true;
+    }
+    if (!changed) return;
+    store_.Save();
+    Redraw();
+}
+
+void DesktopGrid::SetSortMode(const std::wstring& id, CellSortMode mode, bool ascending, bool includeDescendants) {
+    GridCell* cell = store_.Find(id);
+    if (!cell) return;
+    std::vector<std::wstring> ids{ cell->id };
+    if (includeDescendants) CollectDescendants(cell->id, ids);
+    bool changed = false;
+    for (const auto& item : ids) {
+        GridCell* target = store_.Find(item);
+        if (!target || (target->sortMode == mode && target->sortAscending == ascending)) continue;
+        target->sortMode = mode;
+        target->sortAscending = ascending;
+        RefreshCell(item);
+        changed = true;
+    }
+    if (!changed) return;
+    selectedFile_ = static_cast<size_t>(-1);
+    store_.Save();
+    Redraw();
+}
+
 void DesktopGrid::ClearView(const std::wstring& id) {
     views_.erase(id);
 }
 
 bool DesktopGrid::IsVisible(const GridCell& cell) const {
-    if (cell.parentId.empty()) return true;
-    const GridCell* parent = store_.Find(cell.parentId);
-    return parent && !parent->collapsed && !parent->folded && IsVisible(*parent);
+    return cell.parentId.empty();
 }
 
 int DesktopGrid::Depth(const GridCell& cell) const {
@@ -771,6 +1033,212 @@ int DesktopGrid::Depth(const GridCell& cell) const {
 bool DesktopGrid::HasChildren(const std::wstring& id) const {
     for (const auto& cell : store_.Cells()) if (cell.parentId == id) return true;
     return false;
+}
+
+bool DesktopGrid::IsSelfOrDescendant(const std::wstring& id, const std::wstring& ancestorId) const {
+    std::set<std::wstring> seen;
+    std::wstring current = id;
+    while (!current.empty() && seen.insert(current).second) {
+        if (current == ancestorId) return true;
+        const GridCell* cell = store_.Find(current);
+        current = cell ? cell->parentId : std::wstring{};
+    }
+    return false;
+}
+
+bool DesktopGrid::HasChildMenu(const GridCell& cell) const {
+    return cell.parentId.empty() && !cell.folded && !cell.collapsed && HasChildren(cell.id);
+}
+
+int DesktopGrid::SidebarWidth(const GridCell& cell) const {
+    int viewWidth = static_cast<int>(cell.rect.right - cell.rect.left);
+    int maxWidth = (std::max)(72, viewWidth - 100);
+    if (cell.sidebarWidth > 0) {
+        return (std::max)(72, (std::min)(cell.sidebarWidth, maxWidth));
+    }
+    int width = viewWidth / 3;
+    if (width < 100) width = 100;
+    if (width > 150) width = 150;
+    return (std::min)(width, maxWidth);
+}
+
+RECT DesktopGrid::SidebarRect(const GridCell& cell) const {
+    RECT view = ViewRect(cell);
+    return { view.left + 8, view.top + 42, view.left + 8 + SidebarWidth(cell), view.bottom - 8 };
+}
+
+int DesktopGrid::MaxMenuScroll(const GridCell& root) const {
+    RECT side = SidebarRect(root);
+    int sideHeight = static_cast<int>(side.bottom - side.top);
+    int contentHeight = static_cast<int>(MenuCells(root).size()) * 28 + 8;
+    return (std::max)(0, contentHeight - sideHeight);
+}
+
+int DesktopGrid::MenuScrollValue(const GridCell& root) const {
+    auto it = menuScroll_.find(root.id);
+    if (it == menuScroll_.end() || it->second <= 0) return 0;
+    return (std::min)(it->second, MaxMenuScroll(root));
+}
+
+RECT DesktopGrid::MenuItemRect(const GridCell& cell, size_t index) const {
+    RECT side = SidebarRect(cell);
+    int top = static_cast<int>(side.top) + 4 + static_cast<int>(index) * 28 - MenuScrollValue(cell);
+    return { side.left + 4, top, side.right - 4, top + 26 };
+}
+
+RECT DesktopGrid::MenuScrollTrackRect(const GridCell& root) const {
+    RECT side = SidebarRect(root);
+    return { side.right - 7, side.top + 6, side.right - 3, side.bottom - 6 };
+}
+
+RECT DesktopGrid::MenuScrollThumbRect(const GridCell& root) const {
+    int maxScroll = MaxMenuScroll(root);
+    RECT track = MenuScrollTrackRect(root);
+    int trackHeight = static_cast<int>(track.bottom - track.top);
+    if (maxScroll <= 0 || trackHeight <= 0) return { 0, 0, 0, 0 };
+    RECT side = SidebarRect(root);
+    int sideHeight = static_cast<int>(side.bottom - side.top);
+    int contentHeight = sideHeight + maxScroll;
+    int thumbHeight = (std::max)(24, trackHeight * sideHeight / (std::max)(1, contentHeight));
+    if (thumbHeight > trackHeight) thumbHeight = trackHeight;
+    int scroll = MenuScrollValue(root);
+    int thumbTop = static_cast<int>(track.top) + (trackHeight - thumbHeight) * scroll / maxScroll;
+    return { track.left, thumbTop, track.right, thumbTop + thumbHeight };
+}
+
+void DesktopGrid::UpdateMenuScrollFromPoint(const std::wstring& rootId, POINT point) {
+    GridCell* root = store_.Find(rootId);
+    if (!root) return;
+    int maxScroll = MaxMenuScroll(*root);
+    if (maxScroll <= 0) {
+        menuScroll_[rootId] = 0;
+        return;
+    }
+    RECT track = MenuScrollTrackRect(*root);
+    RECT thumb = MenuScrollThumbRect(*root);
+    int trackTop = static_cast<int>(track.top);
+    int trackBottom = static_cast<int>(track.bottom);
+    int thumbHeight = static_cast<int>(thumb.bottom - thumb.top);
+    int usable = (std::max)(1, (trackBottom - trackTop) - thumbHeight);
+    int position = static_cast<int>(point.y) - trackTop - thumbHeight / 2;
+    if (position < 0) position = 0;
+    if (position > usable) position = usable;
+    int scroll = position * maxScroll / usable;
+    if (scroll < 0) scroll = 0;
+    if (scroll > maxScroll) scroll = maxScroll;
+    if (MenuScrollValue(*root) != scroll) {
+        menuScroll_[rootId] = scroll;
+        Redraw();
+    }
+}
+
+int DesktopGrid::MaxContentScroll(const GridCell& root) const {
+    const GridCell* viewCell = ActiveViewCell(root);
+    if (!viewCell) return 0;
+    auto viewIt = views_.find(viewCell->id);
+    if (viewIt == views_.end() || viewIt->second->files.empty()) return 0;
+    RECT area = ClientRect(root);
+    int areaWidth = static_cast<int>(area.right - area.left);
+    int areaHeight = static_cast<int>(area.bottom - area.top);
+    if (areaWidth <= 4 || areaHeight <= 0) return 0;
+    size_t total = viewIt->second->files.size();
+    if (viewCell->viewMode == CellViewMode::List) {
+        int columns = (std::max)(1, (areaWidth - 4) / 150);
+        int rows = static_cast<int>((total + static_cast<size_t>(columns) - 1) / static_cast<size_t>(columns));
+        int contentHeight = 8 + rows * 24;
+        return (std::max)(0, contentHeight - areaHeight);
+    }
+    if (viewCell->viewMode == CellViewMode::Details) {
+        int contentHeight = static_cast<int>(total) * 24 + 4;
+        return (std::max)(0, contentHeight - (areaHeight - 24));
+    }
+    GridLayout layout = GridLayoutFor(viewCell->viewMode);
+    int columns = (std::max)(1, (areaWidth - 4) / layout.itemWidth);
+    int rows = static_cast<int>((total + static_cast<size_t>(columns) - 1) / static_cast<size_t>(columns));
+    int contentHeight = 4 + rows * layout.itemHeight;
+    return (std::max)(0, contentHeight - areaHeight);
+}
+
+int DesktopGrid::ContentScrollValue(const GridCell& root) const {
+    const GridCell* viewCell = ActiveViewCell(root);
+    if (!viewCell) return 0;
+    auto it = contentScroll_.find(viewCell->id);
+    if (it == contentScroll_.end() || it->second <= 0) return 0;
+    return (std::min)(it->second, MaxContentScroll(root));
+}
+
+RECT DesktopGrid::ContentScrollTrackRect(const GridCell& root) const {
+    RECT area = ClientRect(root);
+    return { area.right + 2, area.top + 6, area.right + 6, area.bottom - 14 };
+}
+
+RECT DesktopGrid::ContentScrollThumbRect(const GridCell& root) const {
+    int maxScroll = MaxContentScroll(root);
+    RECT track = ContentScrollTrackRect(root);
+    int trackHeight = static_cast<int>(track.bottom - track.top);
+    if (maxScroll <= 0 || trackHeight <= 0) return { 0, 0, 0, 0 };
+    RECT area = ClientRect(root);
+    int areaHeight = static_cast<int>(area.bottom - area.top);
+    int contentHeight = areaHeight + maxScroll;
+    int thumbHeight = (std::max)(24, trackHeight * areaHeight / (std::max)(1, contentHeight));
+    if (thumbHeight > trackHeight) thumbHeight = trackHeight;
+    int scroll = ContentScrollValue(root);
+    int thumbTop = static_cast<int>(track.top) + (trackHeight - thumbHeight) * scroll / maxScroll;
+    return { track.left, thumbTop, track.right, thumbTop + thumbHeight };
+}
+
+void DesktopGrid::UpdateContentScrollFromPoint(const std::wstring& rootId, POINT point) {
+    GridCell* root = store_.Find(rootId);
+    if (!root) return;
+    const GridCell* viewCell = ActiveViewCell(*root);
+    if (!viewCell) return;
+    int maxScroll = MaxContentScroll(*root);
+    if (maxScroll <= 0) {
+        contentScroll_[viewCell->id] = 0;
+        return;
+    }
+    RECT track = ContentScrollTrackRect(*root);
+    RECT thumb = ContentScrollThumbRect(*root);
+    int trackTop = static_cast<int>(track.top);
+    int trackBottom = static_cast<int>(track.bottom);
+    int thumbHeight = static_cast<int>(thumb.bottom - thumb.top);
+    int usable = (std::max)(1, (trackBottom - trackTop) - thumbHeight);
+    int position = static_cast<int>(point.y) - trackTop - thumbHeight / 2;
+    if (position < 0) position = 0;
+    if (position > usable) position = usable;
+    int scroll = position * maxScroll / usable;
+    if (scroll < 0) scroll = 0;
+    if (scroll > maxScroll) scroll = maxScroll;
+    if (ContentScrollValue(*root) != scroll) {
+        contentScroll_[viewCell->id] = scroll;
+        Redraw();
+    }
+}
+
+std::vector<const GridCell*> DesktopGrid::MenuCells(const GridCell& root) const {
+    std::vector<const GridCell*> result{ &root };
+    std::vector<std::wstring> ids;
+    CollectDescendants(root.id, ids);
+    for (const auto& id : ids) {
+        if (const GridCell* cell = store_.Find(id)) result.push_back(cell);
+    }
+    return result;
+}
+
+const GridCell* DesktopGrid::ActiveViewCell(const GridCell& root) const {
+    if (!HasChildren(root.id)) return &root;
+    auto it = activeViews_.find(root.id);
+    if (it != activeViews_.end()) {
+        const GridCell* candidate = store_.Find(it->second);
+        if (candidate && IsSelfOrDescendant(candidate->id, root.id)) return candidate;
+    }
+    return &root;
+}
+
+void DesktopGrid::SelectActiveView(const std::wstring& rootId, const std::wstring& viewId) {
+    if (rootId.empty() || viewId.empty()) return;
+    activeViews_[rootId] = viewId;
+    selectedFile_ = static_cast<size_t>(-1);
 }
 
 RECT DesktopGrid::ViewRect(const GridCell& cell) const {
@@ -794,17 +1262,55 @@ GridCell* DesktopGrid::CellAtPoint(POINT point) {
     return nullptr;
 }
 
-RECT DesktopGrid::FileRect(const GridCell& cell, size_t index) const {
-    int width = cell.rect.right - cell.rect.left;
-    int columns = (std::max)(1, (width - 20) / 76);
-    int column = static_cast<int>(index % columns);
-    int row = static_cast<int>(index / columns);
-    return { cell.rect.left + 10 + column * 76, cell.rect.top + 44 + row * 70,
-        cell.rect.left + 10 + column * 76 + 76, cell.rect.top + 44 + row * 70 + 66 };
+GridCell* DesktopGrid::TargetCellAtPoint(POINT point) {
+    HitResult hit = HitTest(point);
+    return hit.target ? hit.target : hit.cell;
 }
 
-RECT DesktopGrid::ClientRect(const GridCell& cell) const {
-    return { cell.rect.left + 8, cell.rect.top + 40, cell.rect.right - 8, cell.rect.bottom - 8 };
+RECT DesktopGrid::FileRect(const GridCell& root, CellViewMode mode, size_t index, size_t total) const {
+    RECT area = ClientRect(root);
+    int scroll = ContentScrollValue(root);
+    int areaWidth = static_cast<int>(area.right - area.left);
+    if (mode == CellViewMode::List) {
+        int usableWidth = (std::max)(1, areaWidth - 4);
+        int columns = (std::max)(1, usableWidth / 150);
+        int columnWidth = usableWidth / columns;
+        int rows = static_cast<int>((total + static_cast<size_t>(columns) - 1) / static_cast<size_t>(columns));
+        if (rows < 1) rows = 1;
+        int column = static_cast<int>(index / static_cast<size_t>(rows));
+        int row = static_cast<int>(index % static_cast<size_t>(rows));
+        int left = static_cast<int>(area.left) + 2 + column * columnWidth;
+        int top = static_cast<int>(area.top) + 4 + row * 24 - scroll;
+        int itemWidth = columnWidth;
+        const GridCell* viewCell = ActiveViewCell(root);
+        auto viewIt = views_.find(viewCell ? viewCell->id : root.id);
+        if (viewIt != views_.end() && index < viewIt->second->listWidths.size()) {
+            itemWidth = viewIt->second->listWidths[index];
+        }
+        itemWidth = (std::min)(itemWidth, (std::max)(60, columnWidth - 12));
+        if (itemWidth < 40) itemWidth = 40;
+        return { left, top, left + itemWidth, top + 24 };
+    }
+    if (mode == CellViewMode::Details) {
+        int top = static_cast<int>(area.top) + 24 + static_cast<int>(index) * 24 - scroll;
+        return { area.left, top, area.right, top + 24 };
+    }
+    GridLayout layout = GridLayoutFor(mode);
+    int columns = (std::max)(1, (areaWidth - 4) / layout.itemWidth);
+    int column = static_cast<int>(index % static_cast<size_t>(columns));
+    int row = static_cast<int>(index / static_cast<size_t>(columns));
+    int left = static_cast<int>(area.left) + 2 + column * layout.itemWidth;
+    int top = static_cast<int>(area.top) + 4 + row * layout.itemHeight - scroll;
+    return { left, top, left + layout.itemWidth, top + layout.itemHeight - 4 };
+}
+
+RECT DesktopGrid::ClientRect(const GridCell& root) const {
+    RECT view = ViewRect(root);
+    if (HasChildMenu(root)) {
+        int sidebar = SidebarWidth(root);
+        return { view.left + 8 + sidebar + 10, view.top + 42, view.right - 8, view.bottom - 8 };
+    }
+    return { view.left + 8, view.top + 40, view.right - 8, view.bottom - 8 };
 }
 
 DesktopGrid::HitResult DesktopGrid::HitTest(POINT point) {
@@ -812,14 +1318,15 @@ DesktopGrid::HitResult DesktopGrid::HitTest(POINT point) {
     result.cell = CellAtPoint(point);
     if (!result.cell) return result;
     GridCell* cell = result.cell;
+    result.target = cell;
     RECT view = ViewRect(*cell);
-    if (point.y < view.top + 36 && point.x < view.left + 32) {
-        result.area = HitArea::Fold;
+    if (!cell->folded && HasChildren(cell->id) && point.y < view.top + 36 &&
+        point.x >= view.left + 6 && point.x < view.left + 38) {
+        result.area = HitArea::Children;
         return result;
     }
-    if (!cell->folded && HasChildren(cell->id) && point.y < view.top + 36 &&
-        point.x >= view.right - 34 && point.x < view.right - 6) {
-        result.area = HitArea::Children;
+    if (point.y < view.top + 36 && point.x >= view.right - 34 && point.x < view.right - 6) {
+        result.area = HitArea::Fold;
         return result;
     }
     if (!cell->folded && !cell->locked && point.x >= view.right - 20 && point.y >= view.bottom - 20) {
@@ -830,14 +1337,57 @@ DesktopGrid::HitResult DesktopGrid::HitTest(POINT point) {
         result.area = HitArea::Title;
         return result;
     }
-    auto viewIt = views_.find(cell->id);
+    if (HasChildMenu(*cell)) {
+        RECT side = SidebarRect(*cell);
+        if (MaxMenuScroll(*cell) > 0 && point.x >= side.right - 10 && point.x < side.right &&
+            point.y >= side.top && point.y <= side.bottom) {
+            result.area = HitArea::MenuScroll;
+            return result;
+        }
+        if (point.x >= side.right && point.x <= side.right + 10 &&
+            point.y >= side.top && point.y <= side.bottom) {
+            result.area = HitArea::SidebarDivider;
+            return result;
+        }
+        if (PtInRect(&side, point)) {
+            auto entries = MenuCells(*cell);
+            for (size_t index = 0; index < entries.size(); ++index) {
+                RECT item = MenuItemRect(*cell, index);
+                if (item.top >= side.bottom) break;
+                if (item.bottom <= side.top) continue;
+                if (PtInRect(&item, point)) {
+                    result.area = HitArea::ChildItem;
+                    result.target = store_.Find(entries[index]->id);
+                    return result;
+                }
+            }
+            result.area = HitArea::Client;
+            return result;
+        }
+    }
+    const GridCell* active = ActiveViewCell(*cell);
+    result.target = active ? store_.Find(active->id) : cell;
+    if (!result.target) result.target = cell;
+    RECT contentArea = ClientRect(*cell);
+    if (MaxContentScroll(*cell) > 0 && point.x >= contentArea.right && point.x <= contentArea.right + 8 &&
+        point.y >= contentArea.top && point.y <= contentArea.bottom) {
+        result.area = HitArea::ContentScroll;
+        return result;
+    }
+    auto viewIt = views_.find(result.target->id);
     if (viewIt != views_.end()) {
-        for (size_t index = 0; index < viewIt->second->files.size(); ++index) {
-            RECT rect = FileRect(*cell, index);
-            if (PtInRect(&rect, point)) {
-                result.area = HitArea::File;
-                result.file = index;
-                return result;
+        RECT viewport = contentArea;
+        if (result.target->viewMode == CellViewMode::Details) viewport.top += 24;
+        if (PtInRect(&viewport, point)) {
+            size_t total = viewIt->second->files.size();
+            for (size_t index = 0; index < total; ++index) {
+                RECT rect = FileRect(*cell, result.target->viewMode, index, total);
+                if (rect.bottom <= viewport.top || rect.top >= viewport.bottom) continue;
+                if (PtInRect(&rect, point)) {
+                    result.area = HitArea::File;
+                    result.file = index;
+                    return result;
+                }
             }
         }
     }
@@ -965,7 +1515,8 @@ void DesktopGrid::DrawCell(Gdiplus::Graphics& graphics, const GridCell& cell) {
         static_cast<float>(view.right - view.left),
         static_cast<float>(view.bottom - view.top));
     bool selected = selectedCellId_ == cell.id;
-    bool drop = dropCellId_ == cell.id;
+    bool drop = dropCellId_ == cell.id ||
+        (!dropCellId_.empty() && IsSelfOrDescendant(dropCellId_, cell.id));
     Gdiplus::Color backgroundTop = drop ? Gdiplus::Color(226, 42, 84, 64) : Gdiplus::Color(216, 44, 46, 52);
     Gdiplus::Color backgroundBottom = drop ? Gdiplus::Color(226, 29, 65, 49) : Gdiplus::Color(216, 26, 28, 33);
     Gdiplus::Color border = drop ? Gdiplus::Color(235, 105, 205, 155) : Gdiplus::Color(0, 0, 0, 0);
@@ -993,27 +1544,150 @@ void DesktopGrid::DrawCell(Gdiplus::Graphics& graphics, const GridCell& cell) {
     Gdiplus::RectF titleRect(rect.X + 32, rect.Y + 3, rect.Width - 98, 30);
     graphics.DrawString(cell.name.c_str(), -1, &titleFont, titleRect, &titleFormat, &titleBrush);
 
-    DrawArrow(graphics, { rect.X + 11, rect.Y + 11, 14, 14 }, cell.folded);
     bool children = HasChildren(cell.id);
-    if (children && !cell.folded) DrawArrow(graphics, { rect.GetRight() - 27, rect.Y + 11, 14, 14 }, cell.collapsed);
+    if (children && !cell.folded) DrawMenuIcon(graphics, { rect.X + 11, rect.Y + 10, 16, 16 }, cell.collapsed);
+    DrawArrow(graphics, { rect.GetRight() - 27, rect.Y + 11, 14, 14 }, cell.folded);
     if (cell.locked) DrawLock(graphics, { rect.GetRight() - 50, rect.Y + 11, 13, 14 });
 
-    auto viewIt = views_.find(cell.id);
+    const GridCell* activeView = ActiveViewCell(cell);
     if (!cell.folded) {
+        if (HasChildMenu(cell)) {
+            RECT side = SidebarRect(cell);
+            Gdiplus::RectF sideRect(static_cast<float>(side.left - virtualScreen_.left),
+                static_cast<float>(side.top - virtualScreen_.top),
+                static_cast<float>(side.right - side.left),
+                static_cast<float>(side.bottom - side.top));
+            Gdiplus::GraphicsPath sidePath;
+            AddRoundRect(sidePath, sideRect, 8.0f);
+            Gdiplus::SolidBrush sideBrush(Gdiplus::Color(48, 0, 0, 0));
+            graphics.FillPath(&sideBrush, &sidePath);
+            bool draggingDivider = sidebarDragId_ == cell.id;
+            Gdiplus::Pen divider(draggingDivider ? Gdiplus::Color(140, 246, 162, 198)
+                : Gdiplus::Color(42, 255, 255, 255), draggingDivider ? 1.4f : 1.0f);
+            float dividerX = sideRect.GetRight() + 4.0f;
+            graphics.DrawLine(&divider, dividerX, rect.Y + 42, dividerX, rect.GetBottom() - 8);
+
+            Gdiplus::Font menuFont(&family, 12.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::StringFormat menuFormat;
+            menuFormat.SetAlignment(Gdiplus::StringAlignmentNear);
+            menuFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            menuFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            menuFormat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            int rootDepth = Depth(cell);
+            auto entries = MenuCells(cell);
+            Gdiplus::GraphicsState sideState = graphics.Save();
+            graphics.SetClip(&sidePath, Gdiplus::CombineModeIntersect);
+            for (size_t index = 0; index < entries.size(); ++index) {
+                RECT item = MenuItemRect(cell, index);
+                if (item.top >= side.bottom) break;
+                if (item.bottom <= side.top) continue;
+                const GridCell* entry = entries[index];
+                bool active = activeView && activeView->id == entry->id;
+                Gdiplus::RectF itemRect(static_cast<float>(item.left - virtualScreen_.left),
+                    static_cast<float>(item.top - virtualScreen_.top),
+                    static_cast<float>(item.right - item.left),
+                    static_cast<float>(item.bottom - item.top));
+                if (active) {
+                    Gdiplus::SolidBrush highlight(Gdiplus::Color(72, 246, 162, 198));
+                    Gdiplus::GraphicsPath highlightPath;
+                    AddRoundRect(highlightPath, itemRect, 6.0f);
+                    graphics.FillPath(&highlight, &highlightPath);
+                }
+                int indent = Depth(*entry) - rootDepth;
+                if (indent < 0) indent = 0;
+                if (indent > 4) indent = 4;
+                float textLeft = itemRect.X + 8.0f + indent * 10.0f;
+                float textWidth = itemRect.Width - 14.0f - indent * 10.0f;
+                if (textWidth < 12.0f) textWidth = 12.0f;
+                Gdiplus::SolidBrush menuBrush(active ? Gdiplus::Color(255, 255, 255, 255)
+                    : Gdiplus::Color(225, 224, 226, 232));
+                graphics.DrawString(entry->name.c_str(), -1, &menuFont,
+                    Gdiplus::RectF(textLeft, itemRect.Y, textWidth, itemRect.Height), &menuFormat, &menuBrush);
+            }
+            if (MaxMenuScroll(cell) > 0) {
+                RECT track = MenuScrollTrackRect(cell);
+                RECT thumb = MenuScrollThumbRect(cell);
+                Gdiplus::RectF trackRect(static_cast<float>(track.left - virtualScreen_.left),
+                    static_cast<float>(track.top - virtualScreen_.top),
+                    static_cast<float>(track.right - track.left),
+                    static_cast<float>(track.bottom - track.top));
+                Gdiplus::GraphicsPath trackPath;
+                AddRoundRect(trackPath, trackRect, 2.0f);
+                Gdiplus::SolidBrush trackBrush(Gdiplus::Color(35, 255, 255, 255));
+                graphics.FillPath(&trackBrush, &trackPath);
+                Gdiplus::RectF thumbRect(static_cast<float>(thumb.left - virtualScreen_.left),
+                    static_cast<float>(thumb.top - virtualScreen_.top),
+                    static_cast<float>(thumb.right - thumb.left),
+                    static_cast<float>(thumb.bottom - thumb.top));
+                Gdiplus::GraphicsPath thumbPath;
+                AddRoundRect(thumbPath, thumbRect, 2.0f);
+                Gdiplus::SolidBrush thumbBrush(Gdiplus::Color(150, 225, 228, 234));
+                graphics.FillPath(&thumbBrush, &thumbPath);
+            }
+            graphics.Restore(sideState);
+        }
+
+        RECT content = ClientRect(cell);
+        Gdiplus::RectF contentRect(static_cast<float>(content.left - virtualScreen_.left),
+            static_cast<float>(content.top - virtualScreen_.top),
+            static_cast<float>(content.right - content.left),
+            static_cast<float>(content.bottom - content.top));
+        const std::wstring viewId = activeView ? activeView->id : cell.id;
+        auto viewIt = views_.find(viewId);
         bool empty = viewIt == views_.end() || viewIt->second->files.empty();
         if (empty) {
             Gdiplus::StringFormat format;
             format.SetAlignment(Gdiplus::StringAlignmentCenter);
             format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
             Gdiplus::SolidBrush hintBrush(Gdiplus::Color(125, 214, 217, 224));
-            graphics.DrawString(L"拖入文件或文件夹", -1, &hintFont,
-                Gdiplus::RectF(rect.X + 10, rect.Y + 44, rect.Width - 20, rect.Height - 54), &format, &hintBrush);
+            graphics.DrawString(L"拖入文件或文件夹", -1, &hintFont, contentRect, &format, &hintBrush);
         } else {
-            size_t visibleCount = 0;
-            for (size_t index = 0; index < viewIt->second->files.size(); ++index) {
-                RECT item = FileRect(cell, index);
-                if (item.top > cell.rect.bottom - 8) break;
-                ++visibleCount;
+            const CellViewMode mode = activeView ? activeView->viewMode : cell.viewMode;
+            size_t total = viewIt->second->files.size();
+            Gdiplus::SolidBrush textBrush(Gdiplus::Color(242, 242, 243, 246));
+            Gdiplus::SolidBrush mutedBrush(Gdiplus::Color(190, 204, 207, 214));
+            DetailsColumns detailsColumns{};
+            if (mode == CellViewMode::Details && total > 0) {
+                detailsColumns = DetailsLayout(content);
+                Gdiplus::StringFormat headerFormat;
+                headerFormat.SetAlignment(Gdiplus::StringAlignmentNear);
+                headerFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                headerFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+                headerFormat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                graphics.DrawString(L"名称", -1, &fileFont,
+                    Gdiplus::RectF(static_cast<float>(detailsColumns.nameLeft - virtualScreen_.left),
+                        contentRect.Y, static_cast<float>(detailsColumns.nameWidth), 24.0f),
+                    &headerFormat, &mutedBrush);
+                headerFormat.SetAlignment(Gdiplus::StringAlignmentFar);
+                if (detailsColumns.sizeWidth > 0) {
+                    graphics.DrawString(L"大小", -1, &fileFont,
+                        Gdiplus::RectF(static_cast<float>(detailsColumns.sizeLeft - virtualScreen_.left),
+                            contentRect.Y, static_cast<float>(detailsColumns.sizeWidth - 8), 24.0f),
+                        &headerFormat, &mutedBrush);
+                }
+                if (detailsColumns.dateWidth > 0) {
+                    graphics.DrawString(L"修改日期", -1, &fileFont,
+                        Gdiplus::RectF(static_cast<float>(detailsColumns.dateLeft - virtualScreen_.left),
+                            contentRect.Y, static_cast<float>(detailsColumns.dateWidth - 4), 24.0f),
+                        &headerFormat, &mutedBrush);
+                }
+                Gdiplus::Pen linePen(Gdiplus::Color(40, 255, 255, 255), 1.0f);
+                graphics.DrawLine(&linePen, contentRect.X + 2, contentRect.Y + 23,
+                    contentRect.GetRight() - 2, contentRect.Y + 23);
+            }
+            GridLayout gridLayout = GridLayoutFor(mode);
+            RECT viewport = content;
+            Gdiplus::RectF viewportRect = contentRect;
+            if (mode == CellViewMode::Details) {
+                viewport.top += 24;
+                viewportRect.Y += 24.0f;
+                viewportRect.Height = (std::max)(0.0f, viewportRect.Height - 24.0f);
+            }
+            Gdiplus::GraphicsState contentState = graphics.Save();
+            graphics.SetClip(viewportRect, Gdiplus::CombineModeIntersect);
+            for (size_t index = 0; index < total; ++index) {
+                RECT item = FileRect(cell, mode, index, total);
+                if (item.bottom <= viewport.top || item.top >= viewport.bottom) continue;
                 Gdiplus::RectF itemRect(static_cast<float>(item.left - virtualScreen_.left),
                     static_cast<float>(item.top - virtualScreen_.top),
                     static_cast<float>(item.right - item.left),
@@ -1021,28 +1695,95 @@ void DesktopGrid::DrawCell(Gdiplus::Graphics& graphics, const GridCell& cell) {
                 if (selected && selectedFile_ == index) {
                     Gdiplus::SolidBrush selection(Gdiplus::Color(48, 255, 255, 255));
                     Gdiplus::GraphicsPath selectionPath;
-                    AddRoundRect(selectionPath, itemRect, 6.0f);
+                    AddRoundRect(selectionPath, itemRect, mode == CellViewMode::List || mode == CellViewMode::Details ? 4.0f : 6.0f);
                     graphics.FillPath(&selection, &selectionPath);
                 }
-                if (index < viewIt->second->icons.size() && viewIt->second->icons[index]) {
-                    Gdiplus::Image* image = viewIt->second->icons[index];
-                    graphics.DrawImage(image, Gdiplus::RectF(
-                        itemRect.X + (itemRect.Width - 32) / 2, itemRect.Y, 32, 32));
-                }
-                Gdiplus::StringFormat format;
-                format.SetAlignment(Gdiplus::StringAlignmentCenter);
-                format.SetLineAlignment(Gdiplus::StringAlignmentNear);
-                format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-                format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-                Gdiplus::SolidBrush textBrush(Gdiplus::Color(242, 242, 243, 246));
+                Gdiplus::Image* image = index < viewIt->second->icons.size() ? viewIt->second->icons[index] : nullptr;
                 std::wstring name = FileName(viewIt->second->files[index]);
-                Gdiplus::RectF textRect(itemRect.X, itemRect.Y + 35, itemRect.Width, 28);
-                graphics.DrawString(name.c_str(), -1, &fileFont, textRect, &format, &textBrush);
+                if (mode == CellViewMode::List) {
+                    if (image) {
+                        graphics.DrawImage(image, Gdiplus::RectF(
+                            itemRect.X + 6.0f, itemRect.Y + (itemRect.Height - 16.0f) / 2.0f, 16.0f, 16.0f));
+                    }
+                    Gdiplus::StringFormat format;
+                    format.SetAlignment(Gdiplus::StringAlignmentNear);
+                    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+                    format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                    graphics.DrawString(name.c_str(), -1, &fileFont,
+                        Gdiplus::RectF(itemRect.X + 26.0f, itemRect.Y, itemRect.Width - 30.0f, itemRect.Height),
+                        &format, &textBrush);
+                } else if (mode == CellViewMode::Details) {
+                    if (image) {
+                        graphics.DrawImage(image, Gdiplus::RectF(
+                            itemRect.X + 4.0f, itemRect.Y + (itemRect.Height - 16.0f) / 2.0f, 16.0f, 16.0f));
+                    }
+                    Gdiplus::StringFormat nameFormat;
+                    nameFormat.SetAlignment(Gdiplus::StringAlignmentNear);
+                    nameFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    nameFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+                    nameFormat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                    graphics.DrawString(name.c_str(), -1, &fileFont,
+                        Gdiplus::RectF(static_cast<float>(detailsColumns.nameLeft - virtualScreen_.left),
+                            itemRect.Y, static_cast<float>(detailsColumns.nameWidth), itemRect.Height),
+                        &nameFormat, &textBrush);
+                    Gdiplus::StringFormat valueFormat;
+                    valueFormat.SetAlignment(Gdiplus::StringAlignmentFar);
+                    valueFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                    valueFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+                    valueFormat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                    if (detailsColumns.sizeWidth > 0 && index < viewIt->second->sizes.size() &&
+                        !viewIt->second->sizes[index].empty()) {
+                        graphics.DrawString(viewIt->second->sizes[index].c_str(), -1, &fileFont,
+                            Gdiplus::RectF(static_cast<float>(detailsColumns.sizeLeft - virtualScreen_.left),
+                                itemRect.Y, static_cast<float>(detailsColumns.sizeWidth - 8), itemRect.Height),
+                            &valueFormat, &mutedBrush);
+                    }
+                    if (detailsColumns.dateWidth > 0 && index < viewIt->second->dates.size() &&
+                        !viewIt->second->dates[index].empty()) {
+                        graphics.DrawString(viewIt->second->dates[index].c_str(), -1, &fileFont,
+                            Gdiplus::RectF(static_cast<float>(detailsColumns.dateLeft - virtualScreen_.left),
+                                itemRect.Y, static_cast<float>(detailsColumns.dateWidth - 4), itemRect.Height),
+                            &valueFormat, &mutedBrush);
+                    }
+                } else {
+                    if (image) {
+                        float iconX = itemRect.X + (itemRect.Width - gridLayout.iconSize) / 2.0f;
+                        float iconY = itemRect.Y + gridLayout.iconTop;
+                        graphics.DrawImage(image, Gdiplus::RectF(iconX, iconY,
+                            static_cast<float>(gridLayout.iconSize), static_cast<float>(gridLayout.iconSize)));
+                    }
+                    Gdiplus::StringFormat format;
+                    format.SetAlignment(Gdiplus::StringAlignmentCenter);
+                    format.SetLineAlignment(Gdiplus::StringAlignmentNear);
+                    format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+                    format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                    graphics.DrawString(name.c_str(), -1, &fileFont,
+                        Gdiplus::RectF(itemRect.X, itemRect.Y + gridLayout.textTop,
+                            itemRect.Width, static_cast<float>(gridLayout.textHeight)),
+                        &format, &textBrush);
+                }
             }
-            if (visibleCount < viewIt->second->files.size()) {
-                Gdiplus::SolidBrush moreBrush(Gdiplus::Color(160, 200, 200, 200));
-                graphics.DrawString(L"…", -1, &fileFont,
-                    Gdiplus::PointF(rect.X + 12, rect.GetBottom() - 24), &moreBrush);
+            graphics.Restore(contentState);
+            if (MaxContentScroll(cell) > 0) {
+                RECT track = ContentScrollTrackRect(cell);
+                RECT thumb = ContentScrollThumbRect(cell);
+                Gdiplus::RectF trackRect(static_cast<float>(track.left - virtualScreen_.left),
+                    static_cast<float>(track.top - virtualScreen_.top),
+                    static_cast<float>(track.right - track.left),
+                    static_cast<float>(track.bottom - track.top));
+                Gdiplus::GraphicsPath trackPath;
+                AddRoundRect(trackPath, trackRect, 2.0f);
+                Gdiplus::SolidBrush trackBrush(Gdiplus::Color(35, 255, 255, 255));
+                graphics.FillPath(&trackBrush, &trackPath);
+                Gdiplus::RectF thumbRect(static_cast<float>(thumb.left - virtualScreen_.left),
+                    static_cast<float>(thumb.top - virtualScreen_.top),
+                    static_cast<float>(thumb.right - thumb.left),
+                    static_cast<float>(thumb.bottom - thumb.top));
+                Gdiplus::GraphicsPath thumbPath;
+                AddRoundRect(thumbPath, thumbRect, 2.0f);
+                Gdiplus::SolidBrush thumbBrush(Gdiplus::Color(150, 225, 228, 234));
+                graphics.FillPath(&thumbBrush, &thumbPath);
             }
         }
     }
@@ -1103,6 +1844,19 @@ void DesktopGrid::DrawArrow(Gdiplus::Graphics& graphics, const Gdiplus::RectF& r
     graphics.FillPolygon(&brush, points, 3);
 }
 
+void DesktopGrid::DrawMenuIcon(Gdiplus::Graphics& graphics, const Gdiplus::RectF& rect, bool collapsed) {
+    (void)collapsed;
+    Gdiplus::Pen pen(Gdiplus::Color(230, 230, 230, 230), 1.7f);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    float left = rect.X + 1.0f;
+    float right = rect.GetRight() - 1.0f;
+    for (int index = 0; index < 3; ++index) {
+        float y = rect.Y + 3.0f + index * 5.0f;
+        graphics.DrawLine(&pen, left, y, right, y);
+    }
+}
+
 void DesktopGrid::NewCell(const std::wstring& parentId) {
     GridCell cell;
     cell.name = store_.NextCellName(L"新格子");
@@ -1110,10 +1864,18 @@ void DesktopGrid::NewCell(const std::wstring& parentId) {
         GridCell* parent = store_.Find(parentId);
         if (!parent) return;
         cell.parentId = parentId;
-        cell.rect = { parent->rect.left + 28, parent->rect.top + 28,
-            parent->rect.left + 448, parent->rect.top + 328 };
+        cell.rect = parent->rect;
         parent->collapsed = false;
         parent->folded = false;
+        GridCell* top = parent;
+        std::set<std::wstring> seen;
+        while (!top->parentId.empty() && seen.insert(top->id).second) {
+            GridCell* ancestor = store_.Find(top->parentId);
+            if (!ancestor) break;
+            top = ancestor;
+        }
+        top->collapsed = false;
+        top->folded = false;
     } else {
         RECT work{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
@@ -1294,16 +2056,164 @@ void DesktopGrid::FinishDrawCell() {
 void DesktopGrid::RenameCell(const std::wstring& id) {
     GridCell* cell = store_.Find(id);
     if (!cell || cell->locked) return;
-    std::wstring name;
-    if (!PromptName(L"重命名格子", cell->name, name) || !LayoutStore::IsValidName(name)) return;
+    if (renameEdit_) FinishInlineRename(true);
+
+    const GridCell* root = cell;
+    while (!root->parentId.empty()) {
+        const GridCell* parent = store_.Find(root->parentId);
+        if (!parent || parent == root) break;
+        root = parent;
+    }
+
+    RECT editRect{};
+    int fontPx = 14;
+    if (root != cell && HasChildMenu(*root)) {
+        auto entries = MenuCells(*root);
+        size_t index = entries.size();
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i]->id == cell->id) { index = i; break; }
+        }
+        if (index < entries.size()) {
+            RECT side = SidebarRect(*root);
+            int topWithoutScroll = static_cast<int>(side.top) + 4 + static_cast<int>(index) * 28;
+            int maxScroll = MaxMenuScroll(*root);
+            int scroll = MenuScrollValue(*root);
+            int minTop = static_cast<int>(side.top) + 4;
+            int maxTop = static_cast<int>(side.bottom) - 4 - 26;
+            if (topWithoutScroll - scroll < minTop) scroll = topWithoutScroll - minTop;
+            else if (topWithoutScroll - scroll > maxTop) scroll = topWithoutScroll - maxTop;
+            scroll = (std::max)(0, (std::min)(scroll, maxScroll));
+            if (scroll != MenuScrollValue(*root)) {
+                menuScroll_[root->id] = scroll;
+                Redraw();
+            }
+            RECT item = MenuItemRect(*root, index);
+            int indent = Depth(*cell) - Depth(*root);
+            if (indent < 0) indent = 0;
+            if (indent > 4) indent = 4;
+            int textLeft = static_cast<int>(item.left) + 8 + indent * 10;
+            int textWidth = static_cast<int>(item.right - item.left) - 14 - indent * 10;
+            if (textWidth < 60) textWidth = 60;
+            int width = (std::max)(96, TextPixelWidth(cell->name, 12) + 24);
+            width = (std::min)(width, textWidth);
+            int height = 22;
+            int top = static_cast<int>(item.top) + (static_cast<int>(item.bottom - item.top) - height) / 2;
+            editRect = { textLeft, top, textLeft + width, top + height };
+            fontPx = 12;
+        }
+    }
+    if (editRect.right <= editRect.left) {
+        RECT view = ViewRect(*root);
+        int left = static_cast<int>(view.left) + 32;
+        int maxWidth = static_cast<int>(view.right - view.left) - 98;
+        if (maxWidth < 80) maxWidth = 80;
+        int width = (std::max)(100, TextPixelWidth(cell->name, 14) + 28);
+        width = (std::min)(width, maxWidth);
+        int height = 28;
+        int top = static_cast<int>(view.top) + 4;
+        editRect = { left, top, left + width, top + height };
+        fontPx = 14;
+    }
+
+    if (renameEditFont_) {
+        DeleteObject(renameEditFont_);
+        renameEditFont_ = nullptr;
+    }
+    renameEditFont_ = CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    if (!renameEditBrush_) renameEditBrush_ = CreateSolidBrush(RGB(58, 61, 70));
+    renameCellId_ = id;
+    renameEdit_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"EDIT", cell->name.c_str(),
+        WS_POPUP | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        editRect.left, editRect.top, editRect.right - editRect.left, editRect.bottom - editRect.top,
+        window_, nullptr, instance_, nullptr);
+    if (!renameEdit_) {
+        renameCellId_.clear();
+        if (renameEditFont_) {
+            DeleteObject(renameEditFont_);
+            renameEditFont_ = nullptr;
+        }
+        return;
+    }
+    SetWindowLongPtrW(renameEdit_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    renameEditProc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(renameEdit_, GWLP_WNDPROC,
+        reinterpret_cast<LONG_PTR>(&DesktopGrid::RenameEditProc)));
+    if (renameEditFont_) SendMessageW(renameEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(renameEditFont_), FALSE);
+    ShowWindow(renameEdit_, SW_SHOW);
+    SetWindowPos(renameEdit_, HWND_TOPMOST, editRect.left, editRect.top,
+        editRect.right - editRect.left, editRect.bottom - editRect.top, SWP_SHOWWINDOW);
+    SetForegroundWindow(renameEdit_);
+    SetFocus(renameEdit_);
+    SendMessageW(renameEdit_, EM_SETSEL, 0, -1);
+}
+
+void DesktopGrid::FinishInlineRename(bool commit) {
+    if (!renameEdit_) return;
+    HWND edit = renameEdit_;
+    std::wstring id = renameCellId_;
+    std::wstring text;
+    if (commit && IsWindow(edit)) {
+        int length = GetWindowTextLengthW(edit);
+        if (length > 0) {
+            text.resize(static_cast<size_t>(length) + 1);
+            GetWindowTextW(edit, text.data(), length + 1);
+            text.resize(static_cast<size_t>(length));
+        }
+    }
+    renameEdit_ = nullptr;
+    renameCellId_.clear();
+    if (IsWindow(edit)) {
+        if (renameEditProc_) {
+            SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(renameEditProc_));
+            renameEditProc_ = nullptr;
+        }
+        SetWindowLongPtrW(edit, GWLP_USERDATA, 0);
+        DestroyWindow(edit);
+    }
+    if (renameEditFont_) {
+        DeleteObject(renameEditFont_);
+        renameEditFont_ = nullptr;
+    }
+    GridCell* cell = store_.Find(id);
+    if (!commit || !cell || cell->locked) {
+        Redraw();
+        return;
+    }
+    if (text == cell->name || !LayoutStore::IsValidName(text)) {
+        Redraw();
+        return;
+    }
     std::wstring error;
-    if (!store_.RenameCell(id, name, error)) {
+    if (!store_.RenameCell(id, text, error)) {
+        Redraw();
         MessageBoxW(window_, (L"重命名失败：" + error).c_str(), L"格子收纳", MB_OK | MB_ICONWARNING);
         return;
     }
     StartWatcher(*cell);
     RefreshCell(id);
     Redraw();
+}
+
+LRESULT CALLBACK DesktopGrid::RenameEditProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* app = reinterpret_cast<DesktopGrid*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_KEYDOWN && app && app->window_ && app->renameEdit_ == window) {
+        if (wParam == VK_RETURN) {
+            PostMessageW(app->window_, WM_FINISH_RENAME, 1, 0);
+            return 0;
+        }
+        if (wParam == VK_ESCAPE) {
+            PostMessageW(app->window_, WM_FINISH_RENAME, 0, 0);
+            return 0;
+        }
+    }
+    if (message == WM_CHAR && (wParam == L'\r' || wParam == L'\n' || wParam == 27)) return 0;
+    if (message == WM_KILLFOCUS && app && app->window_ && app->renameEdit_ == window) {
+        PostMessageW(app->window_, WM_FINISH_RENAME, 1, 0);
+        return 0;
+    }
+    WNDPROC proc = app && app->renameEditProc_ ? app->renameEditProc_ : DefWindowProcW;
+    return CallWindowProcW(proc, window, message, wParam, lParam);
 }
 
 void DesktopGrid::CollectDescendants(const std::wstring& id, std::vector<std::wstring>& ids) const {
@@ -1338,10 +2248,23 @@ void DesktopGrid::DeleteCell(const std::wstring& id) {
     for (const auto& item : ids) {
         StopWatcher(item);
         ClearView(item);
+        activeViews_.erase(item);
+    }
+    for (auto it = activeViews_.begin(); it != activeViews_.end();) {
+        if (std::find(ids.begin(), ids.end(), it->second) != ids.end()) it = activeViews_.erase(it);
+        else ++it;
     }
     if (std::find(ids.begin(), ids.end(), selectedCellId_) != ids.end()) {
         selectedCellId_.clear();
         selectedFile_ = static_cast<size_t>(-1);
+    }
+    for (const auto& item : ids) {
+        menuScroll_.erase(item);
+        contentScroll_.erase(item);
+        if (sidebarDragId_ == item) sidebarDragId_.clear();
+        if (menuScrollDragId_ == item) menuScrollDragId_.clear();
+        if (contentScrollDragId_ == item) contentScrollDragId_.clear();
+        if (contextViewCellId_ == item) contextViewCellId_.clear();
     }
     Redraw();
 }
@@ -1457,34 +2380,97 @@ void DesktopGrid::ChooseBorderColors() {
 }
 
 void DesktopGrid::ShowGridMenu(POINT point) {
-    GridCell* cell = CellAtPoint(point);
-    contextCellId_ = cell ? cell->id : std::wstring{};
-    contextFile_ = static_cast<size_t>(-1);
+    HitResult hit = HitTest(point);
+    GridCell* cell = hit.cell;
+    GridCell* target = hit.target ? hit.target : cell;
+    GridCell* viewCell = target ? target : cell;
+    contextCellId_ = target ? target->id : std::wstring{};
+    contextViewCellId_ = viewCell ? viewCell->id : std::wstring{};
+    contextViewUniform_ = cell && viewCell && viewCell->id == cell->id && HasChildren(cell->id);
+    bool inContent = false;
+    if (cell) {
+        RECT contentArea = ClientRect(*cell);
+        inContent = hit.area == HitArea::ContentScroll || PtInRect(&contentArea, point);
+        if (inContent) contextViewUniform_ = false;
+    }
+    contextFile_ = hit.file;
     if (cell) {
         selectedCellId_ = cell->id;
-        HitResult hit = HitTest(point);
-        contextFile_ = hit.file;
         selectedFile_ = hit.file;
         Redraw();
     }
 
+    if (target && contextFile_ != static_cast<size_t>(-1)) {
+        auto view = views_.find(target->id);
+        if (view != views_.end() && contextFile_ < view->second->files.size()) {
+            ShowFileMenu(view->second->files[contextFile_], point);
+            return;
+        }
+        contextFile_ = static_cast<size_t>(-1);
+    }
+
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    if (cell && contextFile_ != static_cast<size_t>(-1) && cell) {
-        auto view = views_.find(cell->id);
-        if (view != views_.end() && contextFile_ < view->second->files.size()) {
-            AppendMenuW(menu, MF_STRING, CMD_OPEN_FILE, L"打开");
-            AppendMenuW(menu, MF_STRING, CMD_SHOW_IN_FOLDER, L"打开文件所在文件夹");
-            AppendMenuW(menu, MF_STRING, CMD_COPY_PATH, L"复制路径");
-        }
-    } else if (cell) {
-        AppendMenuW(menu, MF_STRING, CMD_NEW_CHILD, L"新建子格子");
+    if (target) {
+        if (!inContent) AppendMenuW(menu, MF_STRING, CMD_NEW_CHILD, L"新建子格子");
         AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER, L"打开格子文件夹");
-        if (HasChildren(cell->id)) AppendMenuW(menu, MF_STRING, CMD_TOGGLE_COLLAPSE, cell->collapsed ? L"展开子格子" : L"折叠子格子");
+        if (inContent) AppendMenuW(menu, MF_STRING, CMD_REFRESH, L"刷新");
+        HMENU viewMenu = CreatePopupMenu();
+        if (viewMenu) {
+            struct ViewOption {
+                UINT command;
+                const wchar_t* label;
+                CellViewMode mode;
+            };
+            const ViewOption options[] = {
+                { CMD_VIEW_LARGE, L"大图标", CellViewMode::LargeIcon },
+                { CMD_VIEW_MEDIUM, L"中等图标", CellViewMode::MediumIcon },
+                { CMD_VIEW_SMALL, L"小图标", CellViewMode::SmallIcon },
+                { CMD_VIEW_LIST, L"列表", CellViewMode::List },
+                { CMD_VIEW_DETAILS, L"详细信息", CellViewMode::Details },
+            };
+            for (const auto& option : options) {
+                AppendMenuW(viewMenu, MF_STRING |
+                    (viewCell && viewCell->viewMode == option.mode ? MF_CHECKED : 0),
+                    option.command, option.label);
+            }
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(viewMenu),contextViewUniform_ ? L"查看(所有子格)" : L"查看(当前格)");
+        }
+        HMENU sortMenu = CreatePopupMenu();
+        if (sortMenu && viewCell) {
+            struct SortOption {
+                UINT command;
+                const wchar_t* label;
+                CellSortMode mode;
+            };
+            const SortOption sortOptions[] = {
+                { CMD_SORT_NAME, L"名称", CellSortMode::Name },
+                { CMD_SORT_DATE, L"修改日期", CellSortMode::ModifiedDate },
+                { CMD_SORT_TYPE, L"类型", CellSortMode::Type },
+                { CMD_SORT_SIZE, L"大小", CellSortMode::Size },
+            };
+            for (const auto& option : sortOptions) {
+                AppendMenuW(sortMenu, MF_STRING |
+                    (viewCell->sortMode == option.mode ? MF_CHECKED : 0),
+                    option.command, option.label);
+            }
+            AppendMenuW(sortMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(sortMenu, MF_STRING | (viewCell->sortAscending ? MF_CHECKED : 0),
+                CMD_SORT_ASCENDING, L"递增");
+            AppendMenuW(sortMenu, MF_STRING | (!viewCell->sortAscending ? MF_CHECKED : 0),
+                CMD_SORT_DESCENDING, L"递减");
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sortMenu),
+                contextViewUniform_ ? L"排序方式(所有子格)" : L"排序方式(当前格)");
+        }
+        if (cell && HasChildren(cell->id)) {
+            AppendMenuW(menu, MF_STRING, CMD_TOGGLE_COLLAPSE,
+                cell->collapsed ? L"展开菜单栏" : L"折叠菜单栏");
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | (cell->locked ? MF_CHECKED : 0), CMD_TOGGLE_LOCK, cell->locked ? L"解锁格子" : L"锁定格子");
-        AppendMenuW(menu, MF_STRING | (cell->locked ? MF_GRAYED : 0), CMD_RENAME, L"重命名格子");
-        AppendMenuW(menu, MF_STRING | (cell->locked ? MF_GRAYED : 0), CMD_DELETE, L"删除格子");
+        AppendMenuW(menu, MF_STRING | (target->locked ? MF_CHECKED : 0), CMD_TOGGLE_LOCK,
+            target->locked ? L"解锁格子" : L"锁定格子");
+        AppendMenuW(menu, MF_STRING | (target->locked ? MF_GRAYED : 0), CMD_RENAME, L"重命名格子");
+        AppendMenuW(menu, MF_STRING | (target->locked ? MF_GRAYED : 0), CMD_DELETE, L"删除格子");
     } else {
         AppendMenuW(menu, MF_STRING, CMD_NEW_TOP, L"新建格子");
         AppendMenuW(menu, MF_STRING, CMD_OPEN_ROOT, L"打开格子根目录");
@@ -1494,6 +2480,57 @@ void DesktopGrid::ShowGridMenu(POINT point) {
     DestroyMenu(menu);
     PostMessageW(window_, WM_NULL, 0, 0);
     if (command) OnCommand(command);
+}
+
+void DesktopGrid::ShowFileMenu(const std::wstring& path, POINT point) {
+    PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(path.c_str());
+    if (!pidl) return;
+    IShellFolder* folder = nullptr;
+    PCUITEMID_CHILD child = nullptr;
+    HRESULT hr = SHBindToParent(pidl, IID_IShellFolder, reinterpret_cast<void**>(&folder), &child);
+    if (FAILED(hr) || !folder) {
+        ILFree(pidl);
+        return;
+    }
+    IContextMenu* contextMenu = nullptr;
+    LPCITEMIDLIST children[] = { child };
+    hr = folder->GetUIObjectOf(window_, 1, children, IID_IContextMenu, nullptr,
+        reinterpret_cast<void**>(&contextMenu));
+    HMENU menu = CreatePopupMenu();
+    if (SUCCEEDED(hr) && contextMenu && menu) {
+        IContextMenu3* menu3 = nullptr;
+        IContextMenu2* menu2 = nullptr;
+        if (SUCCEEDED(contextMenu->QueryInterface(IID_IContextMenu3, reinterpret_cast<void**>(&menu3))) && menu3) {
+            shellMenu3_ = menu3;
+        } else if (SUCCEEDED(contextMenu->QueryInterface(IID_IContextMenu2, reinterpret_cast<void**>(&menu2))) && menu2) {
+            shellMenu2_ = menu2;
+        }
+        const UINT idCmdFirst = 1;
+        const UINT idCmdLast = 0x7FFF;
+        hr = contextMenu->QueryContextMenu(menu, 0, idCmdFirst, idCmdLast, CMF_NORMAL | CMF_EXPLORE);
+        if (SUCCEEDED(hr)) {
+            SetForegroundWindow(window_);
+            UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window_, nullptr);
+            PostMessageW(window_, WM_NULL, 0, 0);
+            if (command >= idCmdFirst && command <= idCmdLast) {
+                CMINVOKECOMMANDINFOEX info{};
+                info.cbSize = sizeof(info);
+                info.fMask = CMIC_MASK_ASYNCOK;
+                info.hwnd = window_;
+                info.lpVerb = reinterpret_cast<LPCSTR>(static_cast<ULONG_PTR>(command - idCmdFirst));
+                info.nShow = SW_SHOWNORMAL;
+                contextMenu->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info));
+            }
+        }
+        shellMenu2_ = nullptr;
+        shellMenu3_ = nullptr;
+        if (menu3) menu3->Release();
+        if (menu2) menu2->Release();
+    }
+    if (menu) DestroyMenu(menu);
+    if (contextMenu) contextMenu->Release();
+    folder->Release();
+    ILFree(pidl);
 }
 
 void DesktopGrid::ShowTrayMenu() {
@@ -1524,7 +2561,18 @@ void DesktopGrid::OnCommand(WPARAM command) {
     case CMD_DRAW_CELL: StartDrawCell(); break;
     case CMD_NEW_CHILD: if (!contextCellId_.empty()) NewCell(contextCellId_); break;
     case CMD_OPEN_FOLDER: if (auto* cell = store_.Find(contextCellId_)) OpenFolder(cell->folder); break;
-    case CMD_TOGGLE_COLLAPSE: ToggleCollapse(contextCellId_); break;
+    case CMD_TOGGLE_COLLAPSE: {
+        GridCell* cell = store_.Find(contextCellId_);
+        if (!cell) break;
+        std::set<std::wstring> seen;
+        while (!cell->parentId.empty() && seen.insert(cell->id).second) {
+            GridCell* parent = store_.Find(cell->parentId);
+            if (!parent) break;
+            cell = parent;
+        }
+        ToggleCollapse(cell->id);
+        break;
+    }
     case CMD_TOGGLE_LOCK: ToggleLock(contextCellId_); break;
     case CMD_RENAME: RenameCell(contextCellId_); break;
     case CMD_DELETE: DeleteCell(contextCellId_); break;
@@ -1546,6 +2594,47 @@ void DesktopGrid::OnCommand(WPARAM command) {
     }
     case CMD_SHOW_HIDE: ToggleVisibility(); break;
     case CMD_OPEN_ROOT: OpenFolder(store_.RootPath()); break;
+    case CMD_VIEW_LARGE: SetViewMode(contextViewCellId_, CellViewMode::LargeIcon, contextViewUniform_); break;
+    case CMD_VIEW_MEDIUM: SetViewMode(contextViewCellId_, CellViewMode::MediumIcon, contextViewUniform_); break;
+    case CMD_VIEW_SMALL: SetViewMode(contextViewCellId_, CellViewMode::SmallIcon, contextViewUniform_); break;
+    case CMD_VIEW_LIST: SetViewMode(contextViewCellId_, CellViewMode::List, contextViewUniform_); break;
+    case CMD_VIEW_DETAILS: SetViewMode(contextViewCellId_, CellViewMode::Details, contextViewUniform_); break;
+    case CMD_SORT_NAME: {
+        const GridCell* cell = store_.Find(contextViewCellId_);
+        if (cell) SetSortMode(contextViewCellId_, CellSortMode::Name, cell->sortAscending, contextViewUniform_);
+        break;
+    }
+    case CMD_SORT_DATE: {
+        const GridCell* cell = store_.Find(contextViewCellId_);
+        if (cell) SetSortMode(contextViewCellId_, CellSortMode::ModifiedDate, cell->sortAscending, contextViewUniform_);
+        break;
+    }
+    case CMD_SORT_TYPE: {
+        const GridCell* cell = store_.Find(contextViewCellId_);
+        if (cell) SetSortMode(contextViewCellId_, CellSortMode::Type, cell->sortAscending, contextViewUniform_);
+        break;
+    }
+    case CMD_SORT_SIZE: {
+        const GridCell* cell = store_.Find(contextViewCellId_);
+        if (cell) SetSortMode(contextViewCellId_, CellSortMode::Size, cell->sortAscending, contextViewUniform_);
+        break;
+    }
+    case CMD_SORT_ASCENDING: {
+        const GridCell* cell = store_.Find(contextViewCellId_);
+        if (cell) SetSortMode(contextViewCellId_, cell->sortMode, true, contextViewUniform_);
+        break;
+    }
+    case CMD_SORT_DESCENDING: {
+        const GridCell* cell = store_.Find(contextViewCellId_);
+        if (cell) SetSortMode(contextViewCellId_, cell->sortMode, false, contextViewUniform_);
+        break;
+    }
+    case CMD_REFRESH:
+        if (!contextViewCellId_.empty()) {
+            RefreshCell(contextViewCellId_);
+            Redraw();
+        }
+        break;
     case CMD_STARTUP: {
         bool enabled = !IsStartupEnabled();
         if (!SetStartupEnabled(enabled)) MessageBoxW(window_, L"更新开机自启设置失败。", L"格子收纳", MB_OK | MB_ICONWARNING);
@@ -1662,7 +2751,7 @@ void DesktopGrid::BeginFileDrag(const std::wstring& path) {
 
 bool DesktopGrid::CanDrop(const std::vector<std::wstring>& paths, const std::wstring& targetId) const {
     const GridCell* target = store_.Find(targetId);
-    if (!target || !IsVisible(*target)) return false;
+    if (!target) return false;
     for (const auto& path : paths) {
         if (!PathExists(path) || IsSameOrChild(path, target->folder)) continue;
         if (PathIsDirectory(path) && IsSameOrChild(target->folder, path)) continue;
@@ -1813,6 +2902,12 @@ LRESULT CALLBACK DesktopGrid::MouseHookProc(int code, WPARAM wParam, LPARAM lPar
             wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN) {
             const MSLLHOOKSTRUCT* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
             POINT point{ info->pt.x, info->pt.y };
+            if (hookApp_->renameEdit_) {
+                HWND target = WindowFromPoint(point);
+                if (target != hookApp_->renameEdit_ && !IsChild(hookApp_->renameEdit_, target)) {
+                    PostMessageW(hookApp_->window_, WM_FINISH_RENAME, 1, 0);
+                }
+            }
             GridCell* cell = hookApp_->showAll_ ? hookApp_->CellAtPoint(point) : nullptr;
             if (!cell && hookApp_->moveCellId_.empty() && hookApp_->resizeCellId_.empty() &&
                 (!hookApp_->selectedCellId_.empty() || hookApp_->selectedFile_ != static_cast<size_t>(-1))) {
@@ -1856,6 +2951,38 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
     case WM_CANCEL_DRAW:
         app->CancelDrawCell();
         return 0;
+    case WM_FINISH_RENAME:
+        app->FinishInlineRename(wParam != 0);
+        return 0;
+    case WM_CTLCOLOREDIT:
+        if (app->renameEdit_ && reinterpret_cast<HWND>(lParam) == app->renameEdit_) {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, RGB(245, 245, 245));
+            SetBkColor(dc, RGB(58, 61, 70));
+            if (!app->renameEditBrush_) app->renameEditBrush_ = CreateSolidBrush(RGB(58, 61, 70));
+            return reinterpret_cast<LRESULT>(app->renameEditBrush_);
+        }
+        break;
+    case WM_INITMENUPOPUP:
+    case WM_DRAWITEM:
+    case WM_MEASUREITEM:
+    case WM_MENUCHAR: {
+        if (app->shellMenu3_ || app->shellMenu2_) {
+            LRESULT result = 0;
+            HRESULT hr = E_NOTIMPL;
+            if (app->shellMenu3_) {
+                hr = app->shellMenu3_->HandleMenuMsg2(message, wParam, lParam, &result);
+            } else {
+                hr = app->shellMenu2_->HandleMenuMsg(message, wParam, lParam);
+            }
+            if (SUCCEEDED(hr)) {
+                if (message == WM_INITMENUPOPUP) return 0;
+                if (message == WM_DRAWITEM || message == WM_MEASUREITEM) return TRUE;
+                if (message == WM_MENUCHAR) return result;
+            }
+        }
+        break;
+    }
     case WM_TIMER:
         if (wParam == TIMER_STARTUP) {
             KillTimer(window, TIMER_STARTUP);
@@ -1904,6 +3031,7 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
         ValidateRect(window, nullptr);
         return 0;
     case WM_LBUTTONDOWN: {
+        if (app->renameEdit_) app->FinishInlineRename(true);
         POINT point{ app->virtualScreen_.left + GET_X_LPARAM(lParam), app->virtualScreen_.top + GET_Y_LPARAM(lParam) };
         if (app->drawingCell_) {
             app->drawDragging_ = true;
@@ -1926,6 +3054,29 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
             app->ToggleCollapse(hit.cell->id);
             return 0;
         }
+        if (hit.area == DesktopGrid::HitArea::ChildItem) {
+            if (hit.target) app->SelectActiveView(hit.cell->id, hit.target->id);
+            app->Redraw();
+            return 0;
+        }
+        if (hit.area == DesktopGrid::HitArea::SidebarDivider) {
+            app->sidebarDragId_ = hit.cell->id;
+            SetCapture(window);
+            app->Redraw();
+            return 0;
+        }
+        if (hit.area == DesktopGrid::HitArea::MenuScroll) {
+            app->menuScrollDragId_ = hit.cell->id;
+            app->UpdateMenuScrollFromPoint(hit.cell->id, point);
+            SetCapture(window);
+            return 0;
+        }
+        if (hit.area == DesktopGrid::HitArea::ContentScroll) {
+            app->contentScrollDragId_ = hit.cell->id;
+            app->UpdateContentScrollFromPoint(hit.cell->id, point);
+            SetCapture(window);
+            return 0;
+        }
         SetCapture(window);
         if (hit.area == DesktopGrid::HitArea::Title && !hit.cell->locked) {
             app->moveCellId_ = hit.cell->id;
@@ -1937,8 +3088,8 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
             app->dragStartPoint_ = point;
         }
         app->Redraw();
-        if (hit.area == DesktopGrid::HitArea::File) {
-            auto view = app->views_.find(hit.cell->id);
+        if (hit.area == DesktopGrid::HitArea::File && hit.target) {
+            auto view = app->views_.find(hit.target->id);
             if (view != app->views_.end() && hit.file < view->second->files.size()) {
                 app->trackedDragPath_ = view->second->files[hit.file];
                 app->trackedDragStart_ = POINT{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
@@ -1962,6 +3113,28 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
                 app->trackedDragPath_.clear();
                 ReleaseCapture();
                 PostMessageW(window, WM_BEGIN_FILE_DRAG, 0, 0);
+            }
+            return 0;
+        }
+        if (!app->contentScrollDragId_.empty()) {
+            app->UpdateContentScrollFromPoint(app->contentScrollDragId_, screen);
+            return 0;
+        }
+        if (!app->menuScrollDragId_.empty()) {
+            app->UpdateMenuScrollFromPoint(app->menuScrollDragId_, screen);
+            return 0;
+        }
+        if (!app->sidebarDragId_.empty()) {
+            GridCell* cell = app->store_.Find(app->sidebarDragId_);
+            if (cell) {
+                RECT view = app->ViewRect(*cell);
+                int width = static_cast<int>(screen.x) - (static_cast<int>(view.left) + 8 + 4);
+                int maxWidth = (std::max)(72, static_cast<int>(view.right - view.left) - 100);
+                width = (std::max)(72, (std::min)(width, maxWidth));
+                if (cell->sidebarWidth != width) {
+                    cell->sidebarWidth = width;
+                    app->Redraw();
+                }
             }
             return 0;
         }
@@ -2015,8 +3188,10 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
         }
         if (hit.area == DesktopGrid::HitArea::Title && !hit.cell->locked) SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
         else if (hit.area == DesktopGrid::HitArea::Resize && !hit.cell->locked) SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
+        else if (hit.area == DesktopGrid::HitArea::SidebarDivider) SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
         else if (hit.area == DesktopGrid::HitArea::Fold || hit.area == DesktopGrid::HitArea::Children ||
-            hit.area == DesktopGrid::HitArea::File) SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            hit.area == DesktopGrid::HitArea::File || hit.area == DesktopGrid::HitArea::ChildItem)
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
         else SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         TRACKMOUSEEVENT track{ sizeof(track), TME_LEAVE, window, 0 };
         TrackMouseEvent(&track);
@@ -2028,13 +3203,50 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
             return 0;
         }
         app->trackedDragPath_.clear();
-        if (!app->moveCellId_.empty() || !app->resizeCellId_.empty()) app->store_.Save();
+        if (!app->moveCellId_.empty() || !app->resizeCellId_.empty() || !app->sidebarDragId_.empty()) app->store_.Save();
         app->moveCellId_.clear();
         app->resizeCellId_.clear();
+        app->sidebarDragId_.clear();
+        app->menuScrollDragId_.clear();
+        app->contentScrollDragId_.clear();
         app->snapXActive_ = false;
         app->snapYActive_ = false;
         ReleaseCapture();
         return 0;
+    case WM_MOUSEWHEEL: {
+        if (app->renameEdit_) app->FinishInlineRename(true);
+        POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        GridCell* cell = app->CellAtPoint(point);
+        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        if (cell && delta != 0) {
+            bool overMenu = false;
+            if (app->HasChildMenu(*cell)) {
+                RECT side = app->SidebarRect(*cell);
+                RECT menuZone{ side.left, side.top, side.right + 10, side.bottom };
+                overMenu = PtInRect(&menuZone, point);
+            }
+            if (overMenu) {
+                int maxScroll = app->MaxMenuScroll(*cell);
+                if (maxScroll > 0) {
+                    int scroll = app->MenuScrollValue(*cell) - (delta / WHEEL_DELTA) * 84;
+                    scroll = (std::max)(0, (std::min)(scroll, maxScroll));
+                    app->menuScroll_[cell->id] = scroll;
+                    app->Redraw();
+                }
+            } else {
+                const GridCell* active = app->ActiveViewCell(*cell);
+                std::wstring viewId = active ? active->id : cell->id;
+                int maxScroll = app->MaxContentScroll(*cell);
+                if (maxScroll > 0) {
+                    int scroll = app->ContentScrollValue(*cell) - (delta / WHEEL_DELTA) * 84;
+                    scroll = (std::max)(0, (std::min)(scroll, maxScroll));
+                    app->contentScroll_[viewId] = scroll;
+                    app->Redraw();
+                }
+            }
+        }
+        return 0;
+    }
     case WM_LBUTTONDBLCLK: {
         POINT point{ app->virtualScreen_.left + GET_X_LPARAM(lParam), app->virtualScreen_.top + GET_Y_LPARAM(lParam) };
         if (app->drawingCell_) {
@@ -2048,9 +3260,12 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
         }
         DesktopGrid::HitResult hit = app->HitTest(point);
         if (!hit.cell) return 0;
-        if (hit.area == DesktopGrid::HitArea::File) {
-            auto view = app->views_.find(hit.cell->id);
+        if (hit.area == DesktopGrid::HitArea::File && hit.target) {
+            auto view = app->views_.find(hit.target->id);
             if (view != app->views_.end() && hit.file < view->second->files.size()) app->OpenPath(view->second->files[hit.file]);
+        } else if (hit.area == DesktopGrid::HitArea::ChildItem && hit.target) {
+            app->SelectActiveView(hit.cell->id, hit.target->id);
+            app->Redraw();
         } else if (hit.area == DesktopGrid::HitArea::Title) {
             if (app->HasChildren(hit.cell->id)) app->ToggleCollapse(hit.cell->id);
             else app->OpenFolder(hit.cell->folder);
@@ -2058,6 +3273,7 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
         return 0;
     }
     case WM_RBUTTONDOWN: {
+        if (app->renameEdit_) app->FinishInlineRename(true);
         if (app->drawingCell_) {
             app->suppressRightClickUntil_ = 0;
             app->CancelDrawCell();
@@ -2083,15 +3299,26 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
             app->CancelDrawCell();
             return 0;
         }
-        if (!app->moveCellId_.empty() || !app->resizeCellId_.empty()) app->store_.Save();
+        if (!app->moveCellId_.empty() || !app->resizeCellId_.empty() || !app->sidebarDragId_.empty()) app->store_.Save();
         app->moveCellId_.clear();
         app->resizeCellId_.clear();
+        app->sidebarDragId_.clear();
+        app->menuScrollDragId_.clear();
+        app->contentScrollDragId_.clear();
         app->snapXActive_ = false;
         app->snapYActive_ = false;
         return 0;
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE && app->drawingCell_) {
             app->CancelDrawCell();
+            return 0;
+        }
+        if (wParam == VK_ESCAPE && (!app->sidebarDragId_.empty() || !app->menuScrollDragId_.empty() ||
+            !app->contentScrollDragId_.empty())) {
+            app->sidebarDragId_.clear();
+            app->menuScrollDragId_.clear();
+            app->contentScrollDragId_.clear();
+            ReleaseCapture();
             return 0;
         }
         if (wParam == VK_ESCAPE && (!app->moveCellId_.empty() || !app->resizeCellId_.empty())) {

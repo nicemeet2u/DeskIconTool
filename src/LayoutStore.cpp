@@ -46,6 +46,42 @@ COLORREF ParseColor(const std::wstring& text, COLORREF fallback) {
     return RGB((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF);
 }
 
+const wchar_t* ViewModeKey(CellViewMode mode) {
+    switch (mode) {
+    case CellViewMode::LargeIcon: return L"largeIcon";
+    case CellViewMode::MediumIcon: return L"mediumIcon";
+    case CellViewMode::List: return L"list";
+    case CellViewMode::Details: return L"details";
+    case CellViewMode::SmallIcon:
+    default: return L"smallIcon";
+    }
+}
+
+CellViewMode ParseViewMode(const std::wstring& text) {
+    if (text == L"largeIcon") return CellViewMode::LargeIcon;
+    if (text == L"mediumIcon") return CellViewMode::MediumIcon;
+    if (text == L"list") return CellViewMode::List;
+    if (text == L"details") return CellViewMode::Details;
+    return CellViewMode::SmallIcon;
+}
+
+const wchar_t* SortModeKey(CellSortMode mode) {
+    switch (mode) {
+    case CellSortMode::ModifiedDate: return L"modifiedDate";
+    case CellSortMode::Type: return L"type";
+    case CellSortMode::Size: return L"size";
+    case CellSortMode::Name:
+    default: return L"name";
+    }
+}
+
+CellSortMode ParseSortMode(const std::wstring& text) {
+    if (text == L"modifiedDate") return CellSortMode::ModifiedDate;
+    if (text == L"type") return CellSortMode::Type;
+    if (text == L"size") return CellSortMode::Size;
+    return CellSortMode::Name;
+}
+
 class Json {
 public:
     enum class Type { Null, Bool, Number, String, Array, Object };
@@ -596,6 +632,10 @@ bool LayoutStore::Load() {
             cell.parentId = value.GetString(L"parentId");
             cell.collapsed = value.GetBool(L"collapsed", true);
             cell.folded = value.GetBool(L"folded", false);
+            cell.viewMode = ParseViewMode(value.GetString(L"viewMode"));
+            cell.sortMode = ParseSortMode(value.GetString(L"sortMode"));
+            cell.sortAscending = value.GetBool(L"sortAscending", true);
+            cell.sidebarWidth = value.GetInt(L"sidebarWidth", 0);
             cell.rect.left = value.GetInt(L"x");
             cell.rect.top = value.GetInt(L"y");
             cell.rect.right = cell.rect.left + value.GetInt(L"width", 420);
@@ -654,6 +694,10 @@ bool LayoutStore::Save() const {
         value.object[L"parentId"] = Json::String(cell.parentId);
         value.object[L"collapsed"] = Json::Bool(cell.collapsed);
         value.object[L"folded"] = Json::Bool(cell.folded);
+        value.object[L"viewMode"] = Json::String(ViewModeKey(cell.viewMode));
+        value.object[L"sortMode"] = Json::String(SortModeKey(cell.sortMode));
+        value.object[L"sortAscending"] = Json::Bool(cell.sortAscending);
+        if (cell.sidebarWidth > 0) value.object[L"sidebarWidth"] = Json::Number(cell.sidebarWidth);
         array.array.push_back(std::move(value));
     }
     root.object[L"cells"] = std::move(array);
