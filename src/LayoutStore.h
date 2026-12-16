@@ -48,6 +48,12 @@ public:
     COLORREF BorderEnd() const { return borderEnd_; }
     bool BorderStartTransparent() const { return borderStartTransparent_; }
     bool BorderEndTransparent() const { return borderEndTransparent_; }
+    int BackgroundTransparency() const { return backgroundTransparency_; }
+    void SetBackgroundTransparency(int value) {
+        if (value < 0) value = 0;
+        if (value > 100) value = 100;
+        backgroundTransparency_ = value;
+    }
     void SetBorderColors(COLORREF start, COLORREF end, bool startTransparent, bool endTransparent) {
         borderStart_ = start;
         borderEnd_ = end;
@@ -62,18 +68,30 @@ public:
     bool RenameCell(const std::wstring& id, const std::wstring& newName, std::wstring& error);
     bool DeleteCells(const std::vector<std::wstring>& ids, bool removeEmptyFolders);
 
+    bool ChangeRootPath(const std::wstring& destinationParent, std::wstring& error);
+    bool RenameRoot(const std::wstring& newName, std::wstring& error);
+    bool AdoptRenamedRoot(const std::wstring& newRoot, std::wstring& error);
+    std::wstring PreviewRootPath(const std::wstring& destinationParent) const;
+    bool LegacyRootExists(std::wstring& legacyRoot) const;
+    bool MigrateLegacyRoot(const std::wstring& legacyRoot, std::wstring& error);
+    static std::wstring NormalizeRootPath(const std::wstring& path);
+
     static std::wstring NewId();
     static std::wstring UniqueFolderName(const std::wstring& root, const std::wstring& name);
     static bool IsValidName(const std::wstring& name);
     std::wstring NextCellName(const std::wstring& base) const;
 
 private:
+    bool SaveTo(const std::wstring& path) const;
+
     std::wstring root_;
     std::wstring layoutPath_;
+    std::wstring configPath_;
     COLORREF borderStart_ = RGB(255, 200, 222);
     COLORREF borderEnd_ = RGB(246, 162, 198);
     bool borderStartTransparent_ = false;
     bool borderEndTransparent_ = false;
+    int backgroundTransparency_ = 90;
     std::vector<GridCell> cells_;
 
 public:

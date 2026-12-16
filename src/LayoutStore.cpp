@@ -2,6 +2,7 @@
 
 #include <shlobj.h>
 #include <knownfolders.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cmath>
@@ -445,6 +446,132 @@ std::wstring ErrorText(DWORD error) {
     return result;
 }
 
+bool EqualPath(const std::wstring& left, const std::wstring& right) {
+    return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+bool IsSameOrChildPath(const std::wstring& path, const std::wstring& parent) {
+    std::wstring child = LayoutStore::NormalizeRootPath(path);
+    std::wstring prefix = LayoutStore::NormalizeRootPath(parent);
+    if (prefix.empty() || child.size() < prefix.size()) return false;
+    if (CompareStringOrdinal(child.c_str(), static_cast<int>(prefix.size()), prefix.c_str(), -1, TRUE) != CSTR_EQUAL) return false;
+    if (child.size() == prefix.size()) return true;
+    if (prefix.back() == L'\\') return true;
+    return child[prefix.size()] == L'\\';
+}
+
+std::wstring KnownFolderPath(REFKNOWNFOLDERID id, DWORD flags) {
+    PWSTR path = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, flags, nullptr, &path)) && path) {
+        result = path;
+        CoTaskMemFree(path);
+    }
+    return result;
+}
+
+std::wstring DefaultCellRoot() {
+    std::wstring documents = KnownFolderPath(FOLDERID_Documents, KF_FLAG_CREATE);
+    if (!documents.empty()) return LayoutStore::NormalizeRootPath(documents) + L"\\格子";
+    std::wstring desktop = KnownFolderPath(FOLDERID_Desktop, KF_FLAG_CREATE);
+    if (!desktop.empty()) return LayoutStore::NormalizeRootPath(desktop) + L"\\格子";
+    return L"C:\\格子";
+}
+
+std::wstring ConfigFilePath() {
+    std::wstring appData = KnownFolderPath(FOLDERID_RoamingAppData, 0);
+    if (appData.empty()) {
+        wchar_t buffer[MAX_PATH]{};
+        if (GetEnvironmentVariableW(L"APPDATA", buffer, MAX_PATH) > 0) appData = buffer;
+    }
+    if (appData.empty()) return {};
+    return LayoutStore::NormalizeRootPath(appData) + L"\\DeskIconTool\\config.json";
+}
+
+std::wstring ReadConfigRootPath(const std::wstring& configPath) {
+    if (configPath.empty()) return {};
+    std::ifstream stream(configPath, std::ios::binary);
+    if (!stream) return {};
+    std::string bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF &&
+        static_cast<unsigned char>(bytes[1]) == 0xBB && static_cast<unsigned char>(bytes[2]) == 0xBF) {
+        bytes.erase(0, 3);
+    }
+    try {
+        Json root = Json::Parse(FromUtf8(bytes));
+        return LayoutStore::NormalizeRootPath(root.GetString(L"rootPath"));
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+bool WriteConfigRootPath(const std::wstring& configPath, const std::wstring& root, std::wstring& error) {
+    if (configPath.empty()) {
+        error = L"无法定位配置目录。";
+        return false;
+    }
+    size_t slash = configPath.find_last_of(L"\\/");
+    std::wstring folder = slash == std::wstring::npos ? configPath : configPath.substr(0, slash);
+    int created = SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
+    if (created != ERROR_SUCCESS && created != ERROR_ALREADY_EXISTS) {
+        error = ErrorText(created);
+        return false;
+    }
+    Json config = Json::Object();
+    config.object[L"rootPath"] = Json::String(root);
+    std::wstring temp = configPath + L".tmp";
+    std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
+    if (!stream) {
+        error = L"无法写入配置文件。";
+        return false;
+    }
+    std::string bytes = ToUtf8(config.Dump());
+    stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    stream.close();
+    if (stream.fail()) {
+        DeleteFileW(temp.c_str());
+        error = L"写入配置文件失败。";
+        return false;
+    }
+    if (MoveFileExW(temp.c_str(), configPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(temp.c_str());
+    error = L"写入配置文件失败。";
+    return false;
+}
+
+bool MoveFolder(const std::wstring& source, const std::wstring& destination) {
+    if (MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+    std::wstring from = source;
+    from.push_back(L'\0');
+    from.push_back(L'\0');
+    std::wstring to = destination;
+    to.push_back(L'\0');
+    to.push_back(L'\0');
+    SHFILEOPSTRUCTW operation{};
+    operation.wFunc = FO_MOVE;
+    operation.pFrom = from.c_str();
+    operation.pTo = to.c_str();
+    operation.fFlags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR;
+    return SHFileOperationW(&operation) == 0 && !operation.fAnyOperationsAborted;
+}
+
+std::wstring ParentDirectory(const std::wstring& path) {
+    std::wstring normalized = LayoutStore::NormalizeRootPath(path);
+    size_t slash = normalized.find_last_of(L'\\');
+    if (slash == std::wstring::npos) return {};
+    if (slash == 2 && normalized.size() > 2 && normalized[1] == L':') return normalized.substr(0, 3);
+    if (slash == 0) return L"\\";
+    std::wstring parent = normalized.substr(0, slash);
+    if (parent.size() == 2 && parent[1] == L':') parent.push_back(L'\\');
+    return parent;
+}
+
+std::wstring JoinPath(const std::wstring& base, const std::wstring& name) {
+    if (base.empty()) return name;
+    if (base.back() == L'\\' || base.back() == L'/') return base + name;
+    return base + L"\\" + name;
+}
+
 void NormalizeRect(RECT& rect) {
     int width = rect.right - rect.left;
     int height = rect.bottom - rect.top;
@@ -477,15 +604,218 @@ void NormalizeRect(RECT& rect) {
 } // namespace
 
 LayoutStore::LayoutStore() {
-    PWSTR desktop = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_CREATE, nullptr, &desktop))) {
-        root_ = std::wstring(desktop) + L"\\格子";
-        CoTaskMemFree(desktop);
-    } else {
-        root_ = L"C:\\格子";
+    configPath_ = ConfigFilePath();
+    std::wstring configured = ReadConfigRootPath(configPath_);
+    root_ = configured.empty() ? DefaultCellRoot() : configured;
+    layoutPath_ = JoinPath(root_, L"layout.json");
+    SHCreateDirectoryExW(nullptr, root_.c_str(), nullptr);
+}
+
+std::wstring LayoutStore::NormalizeRootPath(const std::wstring& path) {
+    std::wstring result = path;
+    std::replace(result.begin(), result.end(), L'/', L'\\');
+    while (result.size() > 3 && result.back() == L'\\') result.pop_back();
+    return result;
+}
+
+std::wstring LayoutStore::PreviewRootPath(const std::wstring& destinationParent) const {
+    std::wstring parent = NormalizeRootPath(destinationParent);
+    if (parent.empty() || EqualPath(parent, ParentDirectory(root_))) return {};
+    if (IsSameOrChildPath(parent, root_)) return {};
+    for (const auto& cell : cells_) {
+        if (IsSameOrChildPath(parent, cell.folder)) return {};
     }
-    layoutPath_ = root_ + L"\\layout.json";
-    CreateDirectoryW(root_.c_str(), nullptr);
+    std::wstring baseName = FolderName(root_);
+    if (baseName.empty() || baseName == L"." || baseName == L"..") baseName = L"格子";
+    return UniqueFolderName(parent, baseName);
+}
+
+bool LayoutStore::ChangeRootPath(const std::wstring& destinationParent, std::wstring& error) {
+    std::wstring parent = NormalizeRootPath(destinationParent);
+    if (parent.empty()) {
+        error = L"路径无效。";
+        return false;
+    }
+    if (EqualPath(parent, ParentDirectory(root_))) {
+        error = L"新位置与当前根目录位置相同。";
+        return false;
+    }
+    if (IsSameOrChildPath(parent, root_)) {
+        error = L"不能选择当前根目录或其子目录。";
+        return false;
+    }
+    for (const auto& cell : cells_) {
+        if (IsSameOrChildPath(parent, cell.folder)) {
+            error = L"新路径不能位于格子文件夹内。";
+            return false;
+        }
+    }
+    int created = SHCreateDirectoryExW(nullptr, parent.c_str(), nullptr);
+    if (created != ERROR_SUCCESS && created != ERROR_ALREADY_EXISTS) {
+        error = L"无法创建目录：" + ErrorText(static_cast<DWORD>(created));
+        return false;
+    }
+    std::wstring baseName = FolderName(root_);
+    if (baseName.empty() || baseName == L"." || baseName == L"..") baseName = L"格子";
+    std::wstring target = UniqueFolderName(parent, baseName);
+
+    std::wstring oldRoot = root_;
+    std::wstring oldLayout = layoutPath_;
+    bool moved = false;
+    if (PathExists(oldRoot)) {
+        if (!MoveFolder(oldRoot, target)) {
+            error = L"移动根目录文件夹失败：" + oldRoot;
+            return false;
+        }
+        moved = true;
+    } else {
+        SHCreateDirectoryExW(nullptr, target.c_str(), nullptr);
+    }
+
+    std::vector<std::wstring> oldFolders;
+    oldFolders.reserve(cells_.size());
+    std::wstring normalizedOldRoot = NormalizeRootPath(oldRoot);
+    for (auto& cell : cells_) {
+        oldFolders.push_back(cell.folder);
+        std::wstring cellFolder = NormalizeRootPath(cell.folder);
+        if (IsSameOrChildPath(cellFolder, oldRoot)) {
+            cell.folder = target + cellFolder.substr(normalizedOldRoot.size());
+        } else {
+            cell.folder = cellFolder;
+        }
+    }
+    root_ = target;
+    layoutPath_ = JoinPath(target, L"layout.json");
+    bool layoutSaved = Save();
+    std::wstring configError;
+    bool configSaved = layoutSaved && WriteConfigRootPath(configPath_, target, configError);
+    if (!layoutSaved || !configSaved) {
+        for (size_t index = 0; index < cells_.size(); ++index) cells_[index].folder = oldFolders[index];
+        root_ = oldRoot;
+        layoutPath_ = oldLayout;
+        if (moved) {
+            MoveFolder(target, oldRoot);
+            Save();
+        }
+        error = layoutSaved ? L"写入配置文件失败：" + configError : L"写入布局文件失败。";
+        return false;
+    }
+    return true;
+}
+
+bool LayoutStore::RenameRoot(const std::wstring& newName, std::wstring& error) {
+    if (!IsValidName(newName)) {
+        error = L"名称无效。";
+        return false;
+    }
+    std::wstring sanitized = SanitizeName(newName);
+    std::wstring oldRoot = root_;
+    std::wstring oldName = FolderName(oldRoot);
+    if (EqualPath(sanitized, oldName)) return true;
+    std::wstring parent = ParentDirectory(oldRoot);
+    if (parent.empty()) {
+        error = L"无法确定根目录位置。";
+        return false;
+    }
+    if (!PathExists(oldRoot)) {
+        error = L"根目录不存在。";
+        return false;
+    }
+    std::wstring target = UniqueFolderName(parent, sanitized);
+    if (!MoveFolder(oldRoot, target)) {
+        error = L"重命名根目录失败：" + oldRoot;
+        return false;
+    }
+    std::wstring oldLayout = layoutPath_;
+    std::vector<std::wstring> oldFolders;
+    oldFolders.reserve(cells_.size());
+    std::wstring normalizedOldRoot = NormalizeRootPath(oldRoot);
+    for (auto& cell : cells_) {
+        oldFolders.push_back(cell.folder);
+        std::wstring cellFolder = NormalizeRootPath(cell.folder);
+        if (IsSameOrChildPath(cellFolder, oldRoot)) {
+            cell.folder = target + cellFolder.substr(normalizedOldRoot.size());
+        } else {
+            cell.folder = cellFolder;
+        }
+    }
+    root_ = target;
+    layoutPath_ = JoinPath(target, L"layout.json");
+    bool layoutSaved = Save();
+    std::wstring configError;
+    bool configSaved = layoutSaved && WriteConfigRootPath(configPath_, target, configError);
+    if (!layoutSaved || !configSaved) {
+        for (size_t index = 0; index < cells_.size(); ++index) cells_[index].folder = oldFolders[index];
+        root_ = oldRoot;
+        layoutPath_ = oldLayout;
+        MoveFolder(target, oldRoot);
+        Save();
+        error = layoutSaved ? L"写入配置文件失败：" + configError : L"写入布局文件失败。";
+        return false;
+    }
+    return true;
+}
+
+bool LayoutStore::AdoptRenamedRoot(const std::wstring& newRoot, std::wstring& error) {
+    std::wstring target = NormalizeRootPath(newRoot);
+    if (target.empty() || EqualPath(target, root_)) return true;
+    if (!PathExists(target)) {
+        error = L"新的根目录不存在。";
+        return false;
+    }
+    std::wstring oldRoot = root_;
+    std::wstring oldLayout = layoutPath_;
+    std::wstring normalizedOldRoot = NormalizeRootPath(oldRoot);
+    std::vector<std::wstring> oldFolders;
+    oldFolders.reserve(cells_.size());
+    for (auto& cell : cells_) {
+        oldFolders.push_back(cell.folder);
+        std::wstring cellFolder = NormalizeRootPath(cell.folder);
+        if (IsSameOrChildPath(cellFolder, oldRoot)) {
+            cell.folder = target + cellFolder.substr(normalizedOldRoot.size());
+        }
+    }
+    root_ = target;
+    layoutPath_ = JoinPath(target, L"layout.json");
+    bool layoutSaved = Save();
+    std::wstring configError;
+    bool configSaved = layoutSaved && WriteConfigRootPath(configPath_, target, configError);
+    if (!layoutSaved || !configSaved) {
+        for (size_t index = 0; index < cells_.size(); ++index) cells_[index].folder = oldFolders[index];
+        root_ = oldRoot;
+        layoutPath_ = oldLayout;
+        error = layoutSaved ? L"写入配置文件失败：" + configError : L"写入布局文件失败。";
+        return false;
+    }
+    return true;
+}
+
+bool LayoutStore::LegacyRootExists(std::wstring& legacyRoot) const {
+    std::wstring desktop = KnownFolderPath(FOLDERID_Desktop, 0);
+    if (desktop.empty()) return false;
+    std::wstring legacy = NormalizeRootPath(desktop) + L"\\格子";
+    if (EqualPath(legacy, root_)) return false;
+    if (PathExists(layoutPath_)) return false;
+    if (!PathExists(legacy + L"\\layout.json")) return false;
+    legacyRoot = legacy;
+    return true;
+}
+
+bool LayoutStore::MigrateLegacyRoot(const std::wstring& legacyRoot, std::wstring& error) {
+    std::wstring targetRoot = root_;
+    std::wstring targetLayout = layoutPath_;
+    root_ = NormalizeRootPath(legacyRoot);
+    layoutPath_ = JoinPath(root_, L"layout.json");
+    cells_.clear();
+    Load();
+    if (!ChangeRootPath(ParentDirectory(targetRoot), error)) {
+        cells_.clear();
+        root_ = targetRoot;
+        layoutPath_ = targetLayout;
+        SHCreateDirectoryExW(nullptr, root_.c_str(), nullptr);
+        return false;
+    }
+    return true;
 }
 
 GridCell* LayoutStore::Find(const std::wstring& id) {
@@ -518,20 +848,20 @@ bool LayoutStore::IsValidName(const std::wstring& name) {
 
 std::wstring LayoutStore::UniqueFolderName(const std::wstring& root, const std::wstring& name) {
     std::wstring base = SanitizeName(name);
-    std::wstring candidate = root + L"\\" + base;
+    std::wstring candidate = JoinPath(root, base);
     if (!PathExists(candidate)) return candidate;
     for (int index = 2; index < 10000; ++index) {
-        candidate = root + L"\\" + base + L" (" + std::to_wstring(index) + L")";
+        candidate = JoinPath(root, base + L" (" + std::to_wstring(index) + L")");
         if (!PathExists(candidate)) return candidate;
     }
-    return root + L"\\" + base + L" (" + std::to_wstring(GetTickCount64()) + L")";
+    return JoinPath(root, base + L" (" + std::to_wstring(GetTickCount64()) + L")");
 }
 
 std::wstring LayoutStore::NextCellName(const std::wstring& base) const {
-    std::wstring name = SanitizeName(base.empty() ? L"新格子" : base);
-    for (int index = 0; index < 10000; ++index) {
-        std::wstring candidate = index == 0 ? name : name + std::to_wstring(index);
-        bool exists = PathExists(root_ + L"\\" + candidate);
+    std::wstring name = SanitizeName(base.empty() ? L"new_grid" : base);
+    for (int index = 1; index < 10000; ++index) {
+        std::wstring candidate = name + std::to_wstring(index);
+        bool exists = PathExists(JoinPath(root_, candidate));
         if (!exists) {
             for (const auto& cell : cells_) {
                 if (CompareStringOrdinal(cell.name.c_str(), -1, candidate.c_str(), -1, TRUE) == CSTR_EQUAL) {
@@ -594,6 +924,7 @@ bool LayoutStore::Load() {
     borderEnd_ = RGB(246, 162, 198);
     borderStartTransparent_ = false;
     borderEndTransparent_ = false;
+    backgroundTransparency_ = 90;
     std::ifstream stream(layoutPath_, std::ios::binary);
     if (!stream) {
         RECT work{};
@@ -620,6 +951,7 @@ bool LayoutStore::Load() {
         borderEnd_ = ParseColor(root.GetString(L"borderEnd"), RGB(246, 162, 198));
         borderStartTransparent_ = root.GetBool(L"borderStartTransparent", false);
         borderEndTransparent_ = root.GetBool(L"borderEndTransparent", false);
+        SetBackgroundTransparency(root.GetInt(L"backgroundTransparency", 90));
         const Json* array = root.Get(L"cells");
         if (!array || array->type != Json::Type::Array) throw std::runtime_error("invalid cells");
         std::set<std::wstring> ids;
@@ -673,13 +1005,16 @@ bool LayoutStore::Load() {
     return true;
 }
 
-bool LayoutStore::Save() const {
+bool LayoutStore::Save() const { return SaveTo(layoutPath_); }
+
+bool LayoutStore::SaveTo(const std::wstring& path) const {
     Json root = Json::Object();
     root.object[L"version"] = Json::Number(1);
     root.object[L"borderStart"] = Json::String(ColorText(borderStart_));
     root.object[L"borderEnd"] = Json::String(ColorText(borderEnd_));
     root.object[L"borderStartTransparent"] = Json::Bool(borderStartTransparent_);
     root.object[L"borderEndTransparent"] = Json::Bool(borderEndTransparent_);
+    root.object[L"backgroundTransparency"] = Json::Number(backgroundTransparency_);
     Json array = Json::Array();
     for (const auto& cell : cells_) {
         Json value = Json::Object();
@@ -702,7 +1037,7 @@ bool LayoutStore::Save() const {
     }
     root.object[L"cells"] = std::move(array);
 
-    std::wstring temp = layoutPath_ + L".tmp";
+    std::wstring temp = path + L".tmp";
     std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
     if (!stream) return false;
     std::string bytes = ToUtf8(root.Dump());
@@ -712,7 +1047,7 @@ bool LayoutStore::Save() const {
         DeleteFileW(temp.c_str());
         return false;
     }
-    if (MoveFileExW(temp.c_str(), layoutPath_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
     DeleteFileW(temp.c_str());
     return false;
 }

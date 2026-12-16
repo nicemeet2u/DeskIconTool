@@ -31,14 +31,63 @@ public:
 private:
     struct CellView {
         std::vector<std::wstring> files;
-        std::vector<Gdiplus::Bitmap*> icons;
+        std::vector<std::shared_ptr<Gdiplus::Bitmap>> icons;
+        std::vector<char> iconLoaded;
         std::vector<std::wstring> sizes;
         std::vector<std::wstring> dates;
         std::vector<int> listWidths;
-        ~CellView();
     };
 
-    enum class HitArea { None, Fold, Children, Title, Resize, File, Client, ChildItem, SidebarDivider, MenuScroll, ContentScroll };
+    struct DrawObjects {
+        Gdiplus::FontFamily family{ L"Segoe UI" };
+        Gdiplus::Font titleFont{ &family, 14.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel };
+        Gdiplus::Font fileFont{ &family, 11.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel };
+        Gdiplus::Font menuFont{ &family, 12.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel };
+        Gdiplus::StringFormat titleFormat;
+        Gdiplus::StringFormat nearFormat;
+        Gdiplus::StringFormat farFormat;
+        Gdiplus::StringFormat centerNearFormat;
+        Gdiplus::StringFormat centerCenterFormat;
+        Gdiplus::SolidBrush titleBrush{ Gdiplus::Color(255, 245, 245, 245) };
+        Gdiplus::SolidBrush textBrush{ Gdiplus::Color(242, 242, 243, 246) };
+        Gdiplus::SolidBrush mutedBrush{ Gdiplus::Color(190, 204, 207, 214) };
+        Gdiplus::SolidBrush hintBrush{ Gdiplus::Color(125, 214, 217, 224) };
+        Gdiplus::SolidBrush sideBrush{ Gdiplus::Color(48, 0, 0, 0) };
+        Gdiplus::SolidBrush highlightBrush{ Gdiplus::Color(72, 246, 162, 198) };
+        Gdiplus::SolidBrush menuActiveBrush{ Gdiplus::Color(255, 255, 255, 255) };
+        Gdiplus::SolidBrush menuInactiveBrush{ Gdiplus::Color(225, 224, 226, 232) };
+        Gdiplus::SolidBrush selectionBrush{ Gdiplus::Color(48, 255, 255, 255) };
+        Gdiplus::SolidBrush trackBrush{ Gdiplus::Color(35, 255, 255, 255) };
+        Gdiplus::SolidBrush thumbBrush{ Gdiplus::Color(150, 225, 228, 234) };
+        Gdiplus::Pen separatorPen{ Gdiplus::Color(52, 255, 255, 255), 1.0f };
+        Gdiplus::Pen headerLinePen{ Gdiplus::Color(40, 255, 255, 255), 1.0f };
+        Gdiplus::Pen dividerPen{ Gdiplus::Color(42, 255, 255, 255), 1.0f };
+        Gdiplus::Pen dividerActivePen{ Gdiplus::Color(140, 246, 162, 198), 1.4f };
+        Gdiplus::Pen dropBorderPen{ Gdiplus::Color(235, 105, 205, 155), 1.8f };
+        Gdiplus::Pen handlePen{ Gdiplus::Color(100, 220, 222, 228), 1.0f };
+
+        DrawObjects() {
+            titleFormat.SetAlignment(Gdiplus::StringAlignmentNear);
+            titleFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            titleFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            nearFormat.SetAlignment(Gdiplus::StringAlignmentNear);
+            nearFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            nearFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            nearFormat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            farFormat.SetAlignment(Gdiplus::StringAlignmentFar);
+            farFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            farFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            farFormat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            centerNearFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
+            centerNearFormat.SetLineAlignment(Gdiplus::StringAlignmentNear);
+            centerNearFormat.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            centerNearFormat.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            centerCenterFormat.SetAlignment(Gdiplus::StringAlignmentCenter);
+            centerCenterFormat.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        }
+    };
+
+    enum class HitArea { None, Fold, Children, Lock, Title, Resize, File, Client, ChildItem, SidebarDivider, MenuScroll, ContentScroll };
     struct HitResult {
         GridCell* cell = nullptr;
         GridCell* target = nullptr;
@@ -49,7 +98,6 @@ private:
     friend class DropTarget;
 
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
-    static LRESULT CALLBACK InputDialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK MouseHookProc(int code, WPARAM wParam, LPARAM lParam);
 
     void StartGrid();
@@ -65,6 +113,8 @@ private:
     void RefreshCell(const std::wstring& id);
     void RefreshAllCells();
     void ClearView(const std::wstring& id);
+    std::shared_ptr<Gdiplus::Bitmap> GetIcon(const std::wstring& path, int size);
+    void ReleaseIcons(const std::set<std::wstring>& keepViews);
 
     bool IsVisible(const GridCell& cell) const;
     int Depth(const GridCell& cell) const;
@@ -100,7 +150,7 @@ private:
     void SnapMove(RECT& rect);
 
     void DrawCell(Gdiplus::Graphics& graphics, const GridCell& cell);
-    void DrawLock(Gdiplus::Graphics& graphics, const Gdiplus::RectF& rect);
+    void DrawLock(Gdiplus::Graphics& graphics, const Gdiplus::RectF& rect, bool locked);
     void DrawArrow(Gdiplus::Graphics& graphics, const Gdiplus::RectF& rect, bool collapsed);
     void DrawMenuIcon(Gdiplus::Graphics& graphics, const Gdiplus::RectF& rect, bool collapsed);
 
@@ -123,11 +173,18 @@ private:
     void ShowFileMenu(const std::wstring& path, POINT point);
     void ShowTrayMenu();
     void OnCommand(WPARAM command);
-    bool PromptName(const std::wstring& title, const std::wstring& initial, std::wstring& result);
     void OpenPath(const std::wstring& path);
     void OpenFolder(const std::wstring& path);
     void ShowInFolder(const std::wstring& path);
     void CopyPath(const std::wstring& path);
+    bool PromptFolder(const std::wstring& title, const std::wstring& initial, std::wstring& result);
+    void ChangeRootFolder();
+    void RenameRootFolder();
+    void StartRootWatcher();
+    void StopRootWatcher();
+    void AcquireRootLock();
+    void ReleaseRootLock();
+    void OnRootFolderRenamed(const std::wstring& newName);
 
     void BeginFileDrag(const std::wstring& path);
     bool CanDrop(const std::vector<std::wstring>& paths, const std::wstring& targetId) const;
@@ -161,6 +218,8 @@ private:
     Gdiplus::Bitmap* surface_ = nullptr;
 
     std::map<std::wstring, std::unique_ptr<CellView>> views_;
+    std::map<std::wstring, std::weak_ptr<Gdiplus::Bitmap>> iconCache_;
+    std::unique_ptr<DrawObjects> drawObjects_;
     std::map<std::wstring, std::wstring> activeViews_;
     std::map<std::wstring, std::unique_ptr<DirectoryWatcher>> watchers_;
     std::map<std::wstring, WPARAM> watcherIds_;
@@ -171,6 +230,9 @@ private:
     std::wstring selectedCellId_;
     size_t selectedFile_ = static_cast<size_t>(-1);
     std::wstring hoverCellId_;
+    std::wstring hoverTitleCellId_;
+    std::unique_ptr<ParentRenameWatcher> rootWatcher_;
+    HANDLE rootLock_ = INVALID_HANDLE_VALUE;
     std::wstring dropCellId_;
     std::wstring contextCellId_;
     std::wstring contextViewCellId_;
