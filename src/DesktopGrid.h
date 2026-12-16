@@ -99,6 +99,7 @@ private:
 
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK MouseHookProc(int code, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam);
 
     void StartGrid();
     void CreateSurface();
@@ -200,6 +201,9 @@ private:
     bool SetStartupEnabled(bool enabled);
     void ToggleVisibility();
     void AddTray();
+    void ShowHelp();
+    void ChooseStartupDelay();
+    void OpenConfigFile();
 
     LayoutStore store_;
     HWND window_ = nullptr;
@@ -226,9 +230,11 @@ private:
     std::map<WPARAM, std::wstring> watcherCells_;
     WPARAM nextWatcherId_ = 1;
     std::set<std::wstring> dirtyCells_;
+    std::set<std::wstring> hiddenCells_;
 
     std::wstring selectedCellId_;
     size_t selectedFile_ = static_cast<size_t>(-1);
+    std::wstring pendingRenameCellId_;
     std::wstring hoverCellId_;
     std::wstring hoverTitleCellId_;
     std::unique_ptr<ParentRenameWatcher> rootWatcher_;
@@ -270,5 +276,6 @@ private:
 
     std::unique_ptr<IDropTarget> dropTarget_;
     static HHOOK mouseHook_;
+    static HHOOK keyboardHook_;
     static DesktopGrid* hookApp_;
 };

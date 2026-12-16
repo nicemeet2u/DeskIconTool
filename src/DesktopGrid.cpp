@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
+#include <fstream>
 #include <functional>
 #include <iterator>
 
@@ -28,15 +30,19 @@ constexpr UINT WM_CLEAR_SELECTION = WM_APP + 4;
 constexpr UINT WM_CANCEL_DRAW = WM_APP + 5;
 constexpr UINT WM_FINISH_RENAME = WM_APP + 6;
 constexpr UINT WM_ROOT_RENAMED = WM_APP + 7;
+constexpr UINT WM_F2_RENAME = WM_APP + 8;
+constexpr UINT WM_TOGGLE_HIDE = WM_APP + 9;
 constexpr UINT_PTR TIMER_STARTUP = 1;
 constexpr UINT_PTR TIMER_REFRESH = 2;
 constexpr UINT_PTR TIMER_ROOT_RENAME = 3;
 constexpr UINT ROOT_RENAME_TIMEOUT_MS = 120000;
 constexpr int IDC_BORDER_START_COLOR = 1002;
-constexpr int IDC_BORDER_START_TRANSPARENT = 1003;
 constexpr int IDC_BORDER_END_COLOR = 1004;
-constexpr int IDC_BORDER_END_TRANSPARENT = 1005;
 constexpr int IDC_BACKGROUND_TRANSPARENCY = 1006;
+constexpr int IDC_HELP_SEARCH = 1010;
+constexpr int IDC_HELP_CONTENT = 1011;
+constexpr int IDC_HELP_STATUS = 1012;
+constexpr int IDC_STARTUP_DELAY_EDIT = 1020;
 
 enum Command {
     CMD_NEW_TOP = 0x2000,
@@ -52,6 +58,9 @@ enum Command {
     CMD_COPY_PATH,
     CMD_SHOW_IN_FOLDER,
     CMD_SHOW_HIDE,
+    CMD_HIDE_CELL,
+    CMD_HIDE_OTHER_CELLS,
+    CMD_SHOW_HIDDEN,
     CMD_OPEN_ROOT,
     CMD_CHANGE_ROOT,
     CMD_RENAME_ROOT,
@@ -68,10 +77,14 @@ enum Command {
     CMD_SORT_ASCENDING,
     CMD_SORT_DESCENDING,
     CMD_REFRESH,
+    CMD_STARTUP_DELAY,
+    CMD_CONFIG_FILE,
+    CMD_HELP,
     CMD_EXIT
 };
 
 const wchar_t* g_colorDialogTitle = nullptr;
+bool g_helpDialogOpen = false;
 
 UINT_PTR CALLBACK ColorDialogHook(HWND window, UINT message, WPARAM, LPARAM) {
     if (message == WM_INITDIALOG && g_colorDialogTitle) SetWindowTextW(window, g_colorDialogTitle);
@@ -445,8 +458,6 @@ private:
 struct BorderDialogContext {
     COLORREF startColor = RGB(255, 200, 222);
     COLORREF endColor = RGB(246, 162, 198);
-    bool startTransparent = false;
-    bool endTransparent = false;
     int backgroundTransparency = 90;
     bool confirmed = false;
 };
@@ -473,8 +484,6 @@ LRESULT CALLBACK BorderDialogProc(HWND window, UINT message, WPARAM wParam, LPAR
     case WM_COMMAND: {
         UINT id = LOWORD(wParam);
         if (id == IDOK) {
-            context->startTransparent = SendMessageW(GetDlgItem(window, IDC_BORDER_START_TRANSPARENT), BM_GETCHECK, 0, 0) == BST_CHECKED;
-            context->endTransparent = SendMessageW(GetDlgItem(window, IDC_BORDER_END_TRANSPARENT), BM_GETCHECK, 0, 0) == BST_CHECKED;
             wchar_t transparencyText[16]{};
             GetWindowTextW(GetDlgItem(window, IDC_BACKGROUND_TRANSPARENCY), transparencyText, 16);
             int transparency = _wtoi(transparencyText);
@@ -487,14 +496,6 @@ LRESULT CALLBACK BorderDialogProc(HWND window, UINT message, WPARAM wParam, LPAR
         }
         if (id == IDCANCEL) {
             DestroyWindow(window);
-            return 0;
-        }
-        if (id == IDC_BORDER_START_TRANSPARENT || id == IDC_BORDER_END_TRANSPARENT) {
-            bool start = id == IDC_BORDER_START_TRANSPARENT;
-            HWND check = GetDlgItem(window, id);
-            HWND button = GetDlgItem(window, start ? IDC_BORDER_START_COLOR : IDC_BORDER_END_COLOR);
-            EnableWindow(button, SendMessageW(check, BM_GETCHECK, 0, 0) != BST_CHECKED);
-            InvalidateRect(button, nullptr, TRUE);
             return 0;
         }
         if (id == IDC_BORDER_START_COLOR || id == IDC_BORDER_END_COLOR) {
@@ -514,8 +515,6 @@ LRESULT CALLBACK BorderDialogProc(HWND window, UINT message, WPARAM wParam, LPAR
                 if (start) context->startColor = dialog.rgbResult;
                 else context->endColor = dialog.rgbResult;
                 SetWindowTextW(GetDlgItem(window, id), BorderColorLabel(dialog.rgbResult).c_str());
-                SendMessageW(GetDlgItem(window, start ? IDC_BORDER_START_TRANSPARENT : IDC_BORDER_END_TRANSPARENT), BM_SETCHECK, BST_UNCHECKED, 0);
-                EnableWindow(GetDlgItem(window, id), TRUE);
                 RedrawWindow(GetDlgItem(window, id), nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
             }
             g_colorDialogTitle = nullptr;
@@ -575,6 +574,238 @@ LRESULT CALLBACK BorderDialogProc(HWND window, UINT message, WPARAM wParam, LPAR
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
+struct HelpEntry {
+    std::wstring category;
+    std::wstring title;
+    std::wstring body;
+};
+
+std::wstring HelpFilePath() {
+    wchar_t path[MAX_PATH * 2]{};
+    DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH * 2);
+    std::wstring full(path, length);
+    size_t slash = full.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return L"help.txt";
+    return full.substr(0, slash + 1) + L"help.txt";
+}
+
+bool ReadHelpFile(const std::wstring& path, std::wstring& text) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return false;
+    std::string bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF &&
+        static_cast<unsigned char>(bytes[1]) == 0xFE) {
+        size_t count = (bytes.size() - 2) / sizeof(wchar_t);
+        text.resize(count);
+        if (count > 0) memcpy(text.data(), bytes.data() + 2, count * sizeof(wchar_t));
+        return true;
+    }
+    if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF &&
+        static_cast<unsigned char>(bytes[1]) == 0xBB && static_cast<unsigned char>(bytes[2]) == 0xBF) {
+        bytes.erase(0, 3);
+    }
+    int size = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    if (size <= 0) {
+        text.clear();
+        return true;
+    }
+    text.resize(static_cast<size_t>(size));
+    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), text.data(), size);
+    return true;
+}
+
+std::vector<HelpEntry> ParseHelpEntries(const std::wstring& text) {
+    std::vector<HelpEntry> entries;
+    std::wstring category = L"帮助";
+    HelpEntry current;
+    bool hasCurrent = false;
+    auto flush = [&]() {
+        if (hasCurrent) {
+            entries.push_back(current);
+            hasCurrent = false;
+        }
+    };
+    size_t position = 0;
+    while (position <= text.size()) {
+        size_t end = text.find(L'\n', position);
+        if (end == std::wstring::npos) end = text.size();
+        std::wstring line = text.substr(position, end - position);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        size_t first = line.find_first_not_of(L" \t");
+        size_t last = line.find_last_not_of(L" \t");
+        std::wstring trimmed = first == std::wstring::npos ? L"" : line.substr(first, last - first + 1);
+        if (trimmed.rfind(L"## ", 0) == 0) {
+            flush();
+            current = HelpEntry{ category, trimmed.substr(3), L"" };
+            hasCurrent = true;
+        } else if (trimmed.rfind(L"# ", 0) == 0) {
+            flush();
+            category = trimmed.substr(2);
+        } else if (!trimmed.empty() && hasCurrent) {
+            if (!current.body.empty()) current.body += L"\r\n";
+            current.body += trimmed;
+        }
+        if (end == text.size()) break;
+        position = end + 1;
+    }
+    flush();
+    return entries;
+}
+
+struct HelpDialogContext {
+    const std::vector<HelpEntry>* entries = nullptr;
+    HWND search = nullptr;
+    HWND content = nullptr;
+    HWND status = nullptr;
+    HFONT font = nullptr;
+};
+
+std::wstring BuildHelpText(const std::vector<HelpEntry>& entries, const std::wstring& query, size_t& matched) {
+    std::vector<std::wstring> tokens;
+    std::wstring loweredQuery = LowerCopy(query);
+    size_t start = 0;
+    while (start < loweredQuery.size()) {
+        while (start < loweredQuery.size() && std::iswspace(loweredQuery[start])) ++start;
+        size_t end = start;
+        while (end < loweredQuery.size() && !std::iswspace(loweredQuery[end])) ++end;
+        if (end > start) tokens.push_back(loweredQuery.substr(start, end - start));
+        start = end;
+    }
+
+    std::wstring text;
+    std::wstring currentCategory;
+    matched = 0;
+    for (const auto& entry : entries) {
+        std::wstring haystack = LowerCopy(entry.category + L" " + entry.title + L" " + entry.body);
+        bool ok = true;
+        for (const auto& token : tokens) {
+            if (haystack.find(token) == std::wstring::npos) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        ++matched;
+        if (currentCategory != entry.category) {
+            if (!text.empty()) text += L"\r\n";
+            text += L"【";
+            text += entry.category;
+            text += L"】\r\n\r\n";
+            currentCategory = entry.category;
+        }
+        text += L"● ";
+        text += entry.title;
+        text += L"\r\n    ";
+        text += entry.body;
+        text += L"\r\n\r\n";
+    }
+    if (matched == 0) {
+        text = query.empty()
+            ? L"暂无帮助内容。"
+            : L"未找到与“" + query + L"”匹配的内容。\r\n\r\n请尝试其他关键字，多个关键字请用空格分隔。";
+    }
+    return text;
+}
+
+void RenderHelp(HWND window, HelpDialogContext* context) {
+    if (!context || !context->entries || !context->search || !context->content || !context->status) return;
+    int length = GetWindowTextLengthW(context->search);
+    std::wstring query(static_cast<size_t>(length) + 1, L'\0');
+    int copied = GetWindowTextW(context->search, query.data(), length + 1);
+    query.resize(static_cast<size_t>(copied > 0 ? copied : 0));
+    size_t matched = 0;
+    std::wstring text = BuildHelpText(*context->entries, query, matched);
+    SetWindowTextW(context->content, text.c_str());
+    SendMessageW(context->content, EM_SETSEL, 0, 0);
+    SendMessageW(context->content, EM_SCROLLCARET, 0, 0);
+    std::wstring status;
+    if (query.empty()) {
+        status = L"共 " + std::to_wstring(context->entries->size()) + L" 条说明";
+    } else {
+        status = L"找到 " + std::to_wstring(matched) + L" / " + std::to_wstring(context->entries->size()) + L" 条匹配";
+    }
+    SetWindowTextW(context->status, status.c_str());
+    (void)window;
+}
+
+LRESULT CALLBACK HelpDialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* context = reinterpret_cast<HelpDialogContext*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        context = reinterpret_cast<HelpDialogContext*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(context));
+    }
+    if (!context) return DefWindowProcW(window, message, wParam, lParam);
+    switch (message) {
+    case WM_COMMAND: {
+        UINT id = LOWORD(wParam);
+        UINT code = HIWORD(wParam);
+        if (id == IDC_HELP_SEARCH && code == EN_CHANGE) {
+            RenderHelp(window, context);
+            return 0;
+        }
+        if (id == IDOK) return 0;
+        if (id == IDCANCEL) {
+            DestroyWindow(window);
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        DestroyWindow(window);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+struct StartupDelayDialogContext {
+    int seconds = LayoutStore::DefaultStartupDelaySeconds;
+    bool confirmed = false;
+};
+
+LRESULT CALLBACK StartupDelayDialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* context = reinterpret_cast<StartupDelayDialogContext*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        context = reinterpret_cast<StartupDelayDialogContext*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(context));
+    }
+    if (!context) return DefWindowProcW(window, message, wParam, lParam);
+    switch (message) {
+    case WM_COMMAND: {
+        UINT id = LOWORD(wParam);
+        if (id == IDOK) {
+            wchar_t text[16]{};
+            GetWindowTextW(GetDlgItem(window, IDC_STARTUP_DELAY_EDIT), text, 16);
+            int seconds = _wtoi(text);
+            if (seconds < 0) seconds = 0;
+            if (seconds > LayoutStore::MaxStartupDelaySeconds) seconds = LayoutStore::MaxStartupDelaySeconds;
+            context->seconds = seconds;
+            context->confirmed = true;
+            DestroyWindow(window);
+            return 0;
+        }
+        if (id == IDCANCEL) {
+            DestroyWindow(window);
+            return 0;
+        }
+        break;
+    }
+    case WM_KEYDOWN:
+        if (wParam == VK_RETURN) {
+            SendMessageW(window, WM_COMMAND, IDOK, 0);
+            return 0;
+        }
+        if (wParam == VK_ESCAPE) {
+            SendMessageW(window, WM_COMMAND, IDCANCEL, 0);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(window);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
 BOOL CALLBACK EnumDesktopWindows(HWND window, LPARAM parameter) {
     HWND desktopView = FindWindowExW(window, nullptr, L"SHELLDLL_DefView", nullptr);
     if (desktopView && IsWindowVisible(desktopView)) {
@@ -597,6 +828,7 @@ HWND FindDesktopHost() {
 } // namespace
 
 HHOOK DesktopGrid::mouseHook_ = nullptr;
+HHOOK DesktopGrid::keyboardHook_ = nullptr;
 DesktopGrid* DesktopGrid::hookApp_ = nullptr;
 
 DesktopGrid::DesktopGrid() {
@@ -640,12 +872,19 @@ bool DesktopGrid::Initialize(bool delayedStartup) {
 
     dropTarget_ = std::make_unique<DropTarget>(*this);
     RegisterDragDrop(window_, dropTarget_.get());
+    SetStartupEnabled(store_.StartupEnabled());
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     AddTray();
     hookApp_ = this;
     mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, &DesktopGrid::MouseHookProc, instance_, 0);
-    if (delayedStartup) SetTimer(window_, TIMER_STARTUP, 10000, nullptr);
-    else StartGrid();
+    keyboardHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, &DesktopGrid::KeyboardHookProc, instance_, 0);
+    if (delayedStartup) {
+        int delaySeconds = store_.StartupDelaySeconds();
+        if (delaySeconds > 0) SetTimer(window_, TIMER_STARTUP, static_cast<UINT>(delaySeconds) * 1000u, nullptr);
+        else StartGrid();
+    } else {
+        StartGrid();
+    }
     return true;
 }
 
@@ -663,6 +902,10 @@ void DesktopGrid::Shutdown() {
     if (mouseHook_) {
         UnhookWindowsHookEx(mouseHook_);
         mouseHook_ = nullptr;
+    }
+    if (keyboardHook_) {
+        UnhookWindowsHookEx(keyboardHook_);
+        keyboardHook_ = nullptr;
     }
     if (hookApp_ == this) hookApp_ = nullptr;
     if (window_ && IsWindow(window_)) {
@@ -717,6 +960,8 @@ void DesktopGrid::Shutdown() {
     }
     UnregisterClassW(L"DeskIconToolGridWindow", instance_);
     UnregisterClassW(L"DeskIconToolBorderDialog", instance_);
+    UnregisterClassW(L"DeskIconToolHelpDialog", instance_);
+    UnregisterClassW(L"DeskIconToolStartupDelayDialog", instance_);
     started_ = false;
     moveCellId_.clear();
     resizeCellId_.clear();
@@ -1342,7 +1587,7 @@ RECT DesktopGrid::ViewRect(const GridCell& cell) const {
 
 std::vector<GridCell*> DesktopGrid::VisibleCells() {
     std::vector<GridCell*> result;
-    for (auto& cell : store_.Cells()) if (IsVisible(cell)) result.push_back(&cell);
+    for (auto& cell : store_.Cells()) if (IsVisible(cell) && hiddenCells_.find(cell.id) == hiddenCells_.end()) result.push_back(&cell);
     return result;
 }
 
@@ -1850,20 +2095,16 @@ void DesktopGrid::DrawCell(Gdiplus::Graphics& graphics, const GridCell& cell) {
     Gdiplus::GraphicsPath borderPath;
     AddRoundRect(borderPath, borderRect, 10.5f);
     if (selected && !drop) {
-        bool startTransparent = store_.BorderStartTransparent();
-        bool endTransparent = store_.BorderEndTransparent();
-        if (!startTransparent || !endTransparent) {
-            COLORREF borderStart = store_.BorderStart();
-            COLORREF borderEnd = store_.BorderEnd();
-            Gdiplus::Color startColor(startTransparent ? 0 : 255,
-                GetRValue(borderStart), GetGValue(borderStart), GetBValue(borderStart));
-            Gdiplus::Color endColor(endTransparent ? 0 : 255,
-                GetRValue(borderEnd), GetGValue(borderEnd), GetBValue(borderEnd));
-            Gdiplus::LinearGradientBrush focusBrush(borderRect, startColor, endColor,
-                Gdiplus::LinearGradientModeForwardDiagonal);
-            Gdiplus::Pen borderPen(&focusBrush, 2.0f);
-            graphics.DrawPath(&borderPen, &borderPath);
-        }
+        COLORREF borderStart = store_.BorderStart();
+        COLORREF borderEnd = store_.BorderEnd();
+        Gdiplus::Color startColor(255,
+            GetRValue(borderStart), GetGValue(borderStart), GetBValue(borderStart));
+        Gdiplus::Color endColor(255,
+            GetRValue(borderEnd), GetGValue(borderEnd), GetBValue(borderEnd));
+        Gdiplus::LinearGradientBrush focusBrush(borderRect, startColor, endColor,
+            Gdiplus::LinearGradientModeForwardDiagonal);
+        Gdiplus::Pen borderPen(&focusBrush, 2.0f);
+        graphics.DrawPath(&borderPen, &borderPath);
     } else if (drop) {
         graphics.DrawPath(&d.dropBorderPen, &borderPath);
     }
@@ -2383,21 +2624,19 @@ void DesktopGrid::ChooseBorderColors() {
     BorderDialogContext context;
     context.startColor = store_.BorderStart();
     context.endColor = store_.BorderEnd();
-    context.startTransparent = store_.BorderStartTransparent();
-    context.endTransparent = store_.BorderEndTransparent();
     context.backgroundTransparency = store_.BackgroundTransparency();
     RECT owner{};
     GetWindowRect(window_, &owner);
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
-    RECT windowRect{ 0, 0, 360, 262 };
+    RECT windowRect{ 0, 0, 360, 230 };
     AdjustWindowRectEx(&windowRect, style, FALSE, exStyle);
     int width = windowRect.right - windowRect.left;
     int height = windowRect.bottom - windowRect.top;
     int x = owner.left + (owner.right - owner.left - width) / 2;
     int y = owner.top + (owner.bottom - owner.top - height) / 2;
     HWND dialog = CreateWindowExW(exStyle, dialogClass.lpszClassName,
-        L"修改边框颜色", style, x, y, width, height,
+        L"修改边框颜色/格子背景透明度", style, x, y, width, height,
         window_, nullptr, instance_, &context);
     if (!dialog) return;
 
@@ -2406,36 +2645,26 @@ void DesktopGrid::ChooseBorderColors() {
     HWND startButton = CreateWindowExW(0, L"BUTTON", BorderColorLabel(context.startColor).c_str(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 120, 20, 130, 28, dialog,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BORDER_START_COLOR)), instance_, nullptr);
-    HWND startTransparent = CreateWindowExW(0, L"BUTTON", L"透明",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 260, 22, 64, 24, dialog,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BORDER_START_TRANSPARENT)), instance_, nullptr);
-    SendMessageW(startTransparent, BM_SETCHECK, context.startTransparent ? BST_CHECKED : BST_UNCHECKED, 0);
-    if (context.startTransparent) EnableWindow(startButton, FALSE);
 
     CreateWindowExW(0, L"STATIC", L"渐变结束颜色：", WS_CHILD | WS_VISIBLE,
         20, 64, 96, 22, dialog, nullptr, instance_, nullptr);
-    HWND endButton = CreateWindowExW(0, L"BUTTON", BorderColorLabel(context.endColor).c_str(),
+    CreateWindowExW(0, L"BUTTON", BorderColorLabel(context.endColor).c_str(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 120, 60, 130, 28, dialog,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BORDER_END_COLOR)), instance_, nullptr);
-    HWND endTransparent = CreateWindowExW(0, L"BUTTON", L"透明",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 260, 62, 64, 24, dialog,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BORDER_END_TRANSPARENT)), instance_, nullptr);
-    SendMessageW(endTransparent, BM_SETCHECK, context.endTransparent ? BST_CHECKED : BST_UNCHECKED, 0);
-    if (context.endTransparent) EnableWindow(endButton, FALSE);
 
-    CreateWindowExW(0, L"STATIC", L"背景透明度(0-100)：", WS_CHILD | WS_VISIBLE,
-        20, 104, 120, 22, dialog, nullptr, instance_, nullptr);
+    CreateWindowExW(0, L"STATIC", L"格子背景透明度(0-100)：", WS_CHILD | WS_VISIBLE,
+        20, 104, 140, 22, dialog, nullptr, instance_, nullptr);
     std::wstring transparencyText = std::to_wstring(context.backgroundTransparency);
     CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", transparencyText.c_str(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 142, 100, 60, 24, dialog,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 162, 100, 60, 24, dialog,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BACKGROUND_TRANSPARENCY)), instance_, nullptr);
 
-    CreateWindowExW(0, L"STATIC", L"勾选“透明”后该端颜色不显示。\n起始和结束都为透明时，选中边框不可见。\n背景透明度对所有格子生效，0 为不透明，100 为全透明。",
-        WS_CHILD | WS_VISIBLE, 20, 136, width - 40, 60, dialog, nullptr, instance_, nullptr);
+    CreateWindowExW(0, L"STATIC", L"格子背景透明度对所有格子生效，0 为不透明，100 为全透明。",
+        WS_CHILD | WS_VISIBLE, 20, 136, width - 40, 40, dialog, nullptr, instance_, nullptr);
     CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-        180, 212, 78, 30, dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), instance_, nullptr);
+        180, 180, 78, 30, dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), instance_, nullptr);
     CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        264, 212, 78, 30, dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), instance_, nullptr);
+        264, 180, 78, 30, dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), instance_, nullptr);
 
     HFONT font = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -2445,7 +2674,7 @@ void DesktopGrid::ChooseBorderColors() {
     EnableWindow(window_, FALSE);
     ShowWindow(dialog, SW_SHOW);
     UpdateWindow(dialog);
-    SetFocus(IsWindowEnabled(startButton) ? startButton : startTransparent);
+    SetFocus(startButton);
 
     MSG message{};
     while (IsWindow(dialog) && GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -2459,9 +2688,12 @@ void DesktopGrid::ChooseBorderColors() {
     EnableWindow(window_, TRUE);
     SetForegroundWindow(window_);
     if (!context.confirmed) return;
-    store_.SetBorderColors(context.startColor, context.endColor, context.startTransparent, context.endTransparent);
+    store_.SetBorderColors(context.startColor, context.endColor);
     store_.SetBackgroundTransparency(context.backgroundTransparency);
-    store_.Save();
+    std::wstring error;
+    if (!store_.SaveConfig(error)) {
+        MessageBoxW(window_, (L"保存配置失败：" + error).c_str(), L"格子收纳", MB_OK | MB_ICONWARNING);
+    }
     Redraw();
 }
 
@@ -2558,6 +2790,9 @@ void DesktopGrid::ShowGridMenu(POINT point) {
             target->locked ? L"解锁格子" : L"锁定格子");
         AppendMenuW(menu, MF_STRING | (target->locked ? MF_GRAYED : 0), CMD_RENAME, L"重命名格子");
         AppendMenuW(menu, MF_STRING | (target->locked ? MF_GRAYED : 0), CMD_DELETE, L"删除格子");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, CMD_HIDE_CELL, L"隐藏该窗口");
+        AppendMenuW(menu, MF_STRING, CMD_HIDE_OTHER_CELLS, L"隐藏其他窗口");
     } else {
         AppendMenuW(menu, MF_STRING, CMD_NEW_TOP, L"新建格子");
         AppendMenuW(menu, MF_STRING, CMD_OPEN_ROOT, L"打开格子根目录");
@@ -2627,17 +2862,26 @@ void DesktopGrid::ShowTrayMenu() {
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, CMD_NEW_TOP, L"新建格子");
     AppendMenuW(menu, MF_STRING, CMD_DRAW_CELL, L"画新格子");
-    AppendMenuW(menu, MF_STRING, CMD_SHOW_HIDE, showAll_ ? L"隐藏全部格子" : L"显示全部格子");
+    AppendMenuW(menu, MF_STRING, CMD_SHOW_HIDE,
+        showAll_ ? L"隐藏全部格子(Ctrl+H)" : L"显示全部格子");
+    if (!hiddenCells_.empty()) AppendMenuW(menu, MF_STRING, CMD_SHOW_HIDDEN, L"显示隐藏的窗口");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, CMD_OPEN_ROOT, L"打开格子根目录");
     AppendMenuW(menu, MF_STRING, CMD_RENAME_ROOT, L"重命名根目录");
     AppendMenuW(menu, MF_STRING, CMD_CHANGE_ROOT, L"修改根目录路径...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, CMD_BORDER_COLOR, L"修改边框颜色/背景透明度...");
+    AppendMenuW(menu, MF_STRING, CMD_BORDER_COLOR, L"修改边框颜色/格子背景透明度...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (IsStartupEnabled() ? MF_CHECKED : 0), CMD_STARTUP,
-        IsStartupEnabled() ? L"关闭开机自启" : L"开启开机自启（延迟 10 秒）");
+    bool startupEnabled = IsStartupEnabled();
+    int delaySeconds = store_.StartupDelaySeconds();
+    AppendMenuW(menu, MF_STRING | (startupEnabled ? MF_CHECKED : 0), CMD_STARTUP,
+        (L"开机自启（延迟 " + std::to_wstring(delaySeconds) + L" 秒）").c_str());
+    AppendMenuW(menu, MF_STRING, CMD_STARTUP_DELAY,
+        (L"修改开机自启延迟(" + std::to_wstring(delaySeconds) + L"秒)...").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, CMD_CONFIG_FILE, L"修改配置(config.json)...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, CMD_HELP, L"帮助");
     AppendMenuW(menu, MF_STRING, CMD_EXIT, L"退出");
     POINT point{};
     GetCursorPos(&point);
@@ -2646,6 +2890,193 @@ void DesktopGrid::ShowTrayMenu() {
     DestroyMenu(menu);
     PostMessageW(window_, WM_NULL, 0, 0);
     if (command) OnCommand(command);
+}
+
+void DesktopGrid::ShowHelp() {
+    WNDCLASSEXW dialogClass{};
+    dialogClass.cbSize = sizeof(dialogClass);
+    dialogClass.lpfnWndProc = &HelpDialogProc;
+    dialogClass.hInstance = instance_;
+    dialogClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    dialogClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    dialogClass.lpszClassName = L"DeskIconToolHelpDialog";
+    if (!GetClassInfoExW(instance_, dialogClass.lpszClassName, &dialogClass)) RegisterClassExW(&dialogClass);
+
+    HelpDialogContext context;
+    std::wstring helpPath = HelpFilePath();
+    std::wstring helpText;
+    std::vector<HelpEntry> entries;
+    if (ReadHelpFile(helpPath, helpText)) entries = ParseHelpEntries(helpText);
+    if (entries.empty()) {
+        entries.push_back(HelpEntry{ L"帮助", L"未找到帮助文件",
+            L"无法读取帮助文件或文件为空：" + helpPath });
+    }
+    context.entries = &entries;
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
+    RECT windowRect{ 0, 0, 720, 620 };
+    AdjustWindowRectEx(&windowRect, style, FALSE, exStyle);
+    int width = windowRect.right - windowRect.left;
+    int height = windowRect.bottom - windowRect.top;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitorInfo{ sizeof(monitorInfo) };
+    RECT work{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (monitor && GetMonitorInfoW(monitor, &monitorInfo)) work = monitorInfo.rcWork;
+    int x = work.left + (work.right - work.left - width) / 2;
+    int y = work.top + (work.bottom - work.top - height) / 2;
+    HWND dialog = CreateWindowExW(exStyle, dialogClass.lpszClassName, L"帮助 - 格子收纳",
+        style, x, y, width, height, window_, nullptr, instance_, &context);
+    if (!dialog) return;
+
+    RECT client{};
+    GetClientRect(dialog, &client);
+    int clientWidth = client.right;
+    int clientHeight = client.bottom;
+
+    CreateWindowExW(0, L"STATIC", L"搜索：", WS_CHILD | WS_VISIBLE,
+        16, 19, 44, 20, dialog, nullptr, instance_, nullptr);
+    context.search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        64, 15, clientWidth - 80, 24, dialog,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HELP_SEARCH)), instance_, nullptr);
+    SendMessageW(context.search, EM_SETCUEBANNER, TRUE,
+        reinterpret_cast<LPARAM>(L"输入关键字搜索，多个关键字用空格分隔"));
+
+    context.content = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL,
+        16, 50, clientWidth - 32, clientHeight - 100, dialog,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HELP_CONTENT)), instance_, nullptr);
+    context.status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+        16, clientHeight - 38, clientWidth - 140, 20, dialog,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HELP_STATUS)), instance_, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"关闭", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        clientWidth - 104, clientHeight - 44, 88, 28, dialog,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), instance_, nullptr);
+
+    HFONT font = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    context.font = font;
+    if (font) EnumChildWindows(dialog, &ApplyDialogFont, reinterpret_cast<LPARAM>(font));
+    RenderHelp(dialog, &context);
+
+    g_helpDialogOpen = true;
+    EnableWindow(window_, FALSE);
+    ShowWindow(dialog, SW_SHOW);
+    UpdateWindow(dialog);
+    SetForegroundWindow(dialog);
+    SetFocus(context.search);
+
+    MSG message{};
+    while (IsWindow(dialog) && GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(dialog, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    if (IsWindow(dialog)) DestroyWindow(dialog);
+    g_helpDialogOpen = false;
+    if (font) DeleteObject(font);
+    EnableWindow(window_, TRUE);
+    SetForegroundWindow(window_);
+}
+
+void DesktopGrid::ChooseStartupDelay() {
+    WNDCLASSEXW dialogClass{};
+    dialogClass.cbSize = sizeof(dialogClass);
+    dialogClass.lpfnWndProc = &StartupDelayDialogProc;
+    dialogClass.hInstance = instance_;
+    dialogClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    dialogClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    dialogClass.lpszClassName = L"DeskIconToolStartupDelayDialog";
+    if (!GetClassInfoExW(instance_, dialogClass.lpszClassName, &dialogClass)) RegisterClassExW(&dialogClass);
+
+    StartupDelayDialogContext context;
+    context.seconds = store_.StartupDelaySeconds();
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
+    RECT windowRect{ 0, 0, 360, 184 };
+    AdjustWindowRectEx(&windowRect, style, FALSE, exStyle);
+    int width = windowRect.right - windowRect.left;
+    int height = windowRect.bottom - windowRect.top;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitorInfo{ sizeof(monitorInfo) };
+    RECT work{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (monitor && GetMonitorInfoW(monitor, &monitorInfo)) work = monitorInfo.rcWork;
+    int x = work.left + (work.right - work.left - width) / 2;
+    int y = work.top + (work.bottom - work.top - height) / 2;
+    HWND dialog = CreateWindowExW(exStyle, dialogClass.lpszClassName, L"开机自启延迟",
+        style, x, y, width, height, window_, nullptr, instance_, &context);
+    if (!dialog) return;
+
+    RECT client{};
+    GetClientRect(dialog, &client);
+    int clientWidth = client.right;
+    int clientHeight = client.bottom;
+
+    CreateWindowExW(0, L"STATIC", L"开机自启延迟时间（秒，0-3600）：", WS_CHILD | WS_VISIBLE,
+        20, 22, clientWidth - 40, 20, dialog, nullptr, instance_, nullptr);
+    std::wstring secondsText = std::to_wstring(context.seconds);
+    HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", secondsText.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+        20, 50, 110, 26, dialog,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_STARTUP_DELAY_EDIT)), instance_, nullptr);
+    CreateWindowExW(0, L"STATIC", L"0 表示立即启动，默认 10 秒。", WS_CHILD | WS_VISIBLE,
+        20, 88, clientWidth - 40, 20, dialog, nullptr, instance_, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        clientWidth - 184, clientHeight - 46, 78, 28, dialog,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), instance_, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        clientWidth - 100, clientHeight - 46, 78, 28, dialog,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), instance_, nullptr);
+
+    HFONT font = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    if (font) EnumChildWindows(dialog, &ApplyDialogFont, reinterpret_cast<LPARAM>(font));
+
+    EnableWindow(window_, FALSE);
+    ShowWindow(dialog, SW_SHOW);
+    UpdateWindow(dialog);
+    SetForegroundWindow(dialog);
+    SetFocus(edit);
+    SendMessageW(edit, EM_SETSEL, 0, -1);
+
+    MSG message{};
+    while (IsWindow(dialog) && GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(dialog, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    if (IsWindow(dialog)) DestroyWindow(dialog);
+    if (font) DeleteObject(font);
+    EnableWindow(window_, TRUE);
+    SetForegroundWindow(window_);
+    if (!context.confirmed) return;
+    store_.SetStartupDelaySeconds(context.seconds);
+    std::wstring error;
+    if (!store_.SaveConfig(error)) {
+        MessageBoxW(window_, (L"保存配置失败：" + error).c_str(), L"格子收纳", MB_OK | MB_ICONWARNING);
+    }
+}
+
+void DesktopGrid::OpenConfigFile() {
+    std::wstring error;
+    if (!store_.SaveConfig(error)) {
+        MessageBoxW(window_, (L"保存配置失败：" + error).c_str(), L"格子收纳", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    std::wstring path = store_.ConfigPath();
+    std::wstring arguments = L"\"" + path + L"\"";
+    HINSTANCE result = ShellExecuteW(window_, L"open", L"notepad.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(result) <= 32) {
+        MessageBoxW(window_, (L"无法打开配置文件：" + path).c_str(), L"格子收纳", MB_OK | MB_ICONWARNING);
+    }
 }
 
 void DesktopGrid::OnCommand(WPARAM command) {
@@ -2686,6 +3117,34 @@ void DesktopGrid::OnCommand(WPARAM command) {
         break;
     }
     case CMD_SHOW_HIDE: ToggleVisibility(); break;
+    case CMD_HIDE_CELL:
+    case CMD_HIDE_OTHER_CELLS: {
+        GridCell* cell = store_.Find(contextCellId_);
+        if (!cell) break;
+        std::set<std::wstring> seen;
+        while (!cell->parentId.empty() && seen.insert(cell->id).second) {
+            GridCell* parent = store_.Find(cell->parentId);
+            if (!parent) break;
+            cell = parent;
+        }
+        if (command == CMD_HIDE_CELL) {
+            hiddenCells_.insert(cell->id);
+        } else {
+            for (GridCell& item : store_.Cells()) {
+                if (IsVisible(item) && item.id != cell->id) hiddenCells_.insert(item.id);
+            }
+            hiddenCells_.erase(cell->id);
+        }
+        if (!store_.Find(selectedCellId_) || hiddenCells_.count(selectedCellId_)) selectedCellId_.clear();
+        hoverCellId_.clear();
+        hoverTitleCellId_.clear();
+        Redraw();
+        break;
+    }
+    case CMD_SHOW_HIDDEN:
+        hiddenCells_.clear();
+        Redraw();
+        break;
     case CMD_OPEN_ROOT: OpenFolder(store_.RootPath()); break;
     case CMD_CHANGE_ROOT: ChangeRootFolder(); break;
     case CMD_RENAME_ROOT: RenameRootFolder(); break;
@@ -2734,6 +3193,9 @@ void DesktopGrid::OnCommand(WPARAM command) {
         if (!SetStartupEnabled(enabled)) MessageBoxW(window_, L"更新开机自启设置失败。", L"格子收纳", MB_OK | MB_ICONWARNING);
         break;
     }
+    case CMD_STARTUP_DELAY: ChooseStartupDelay(); break;
+    case CMD_CONFIG_FILE: OpenConfigFile(); break;
+    case CMD_HELP: ShowHelp(); break;
     case CMD_EXIT: PostQuitMessage(0); break;
     default: break;
     }
@@ -3025,14 +3487,7 @@ void DesktopGrid::DropPaths(const std::vector<std::wstring>& paths, const std::w
 }
 
 bool DesktopGrid::IsStartupEnabled() const {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
-    wchar_t buffer[1024]{};
-    DWORD size = sizeof(buffer);
-    DWORD type = 0;
-    LONG result = RegQueryValueExW(key, L"DeskIconTool", nullptr, &type, reinterpret_cast<LPBYTE>(buffer), &size);
-    RegCloseKey(key);
-    return result == ERROR_SUCCESS && type == REG_SZ && buffer[0] != L'\0';
+    return store_.StartupEnabled();
 }
 
 bool DesktopGrid::SetStartupEnabled(bool enabled) {
@@ -3051,14 +3506,23 @@ bool DesktopGrid::SetStartupEnabled(bool enabled) {
         if (result == ERROR_FILE_NOT_FOUND) result = ERROR_SUCCESS;
     }
     RegCloseKey(key);
-    return result == ERROR_SUCCESS;
+    if (result != ERROR_SUCCESS) return false;
+    store_.SetStartupEnabled(enabled);
+    std::wstring error;
+    return store_.SaveConfig(error);
 }
 
 void DesktopGrid::ToggleVisibility() {
     showAll_ = !showAll_;
+    if (showAll_) hiddenCells_.clear();
     if (window_) ShowWindow(window_, showAll_ ? SW_SHOWNOACTIVATE : SW_HIDE);
-    if (showAll_) Redraw();
-    else ReleaseIcons({});
+    if (showAll_) {
+        CreateSurface();
+        Redraw();
+    } else {
+        ReleaseIcons({});
+        DestroySurface();
+    }
 }
 
 LRESULT CALLBACK DesktopGrid::MouseHookProc(int code, WPARAM wParam, LPARAM lParam) {
@@ -3084,6 +3548,50 @@ LRESULT CALLBACK DesktopGrid::MouseHookProc(int code, WPARAM wParam, LPARAM lPar
             if (!cell && hookApp_->moveCellId_.empty() && hookApp_->resizeCellId_.empty() &&
                 (!hookApp_->selectedCellId_.empty() || hookApp_->selectedFile_ != static_cast<size_t>(-1))) {
                 PostMessageW(hookApp_->window_, WM_CLEAR_SELECTION, 0, 0);
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+LRESULT CALLBACK DesktopGrid::KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) &&
+        hookApp_ && hookApp_->started_ && hookApp_->window_ && hookApp_->showAll_ &&
+        !hookApp_->drawingCell_ && !hookApp_->renameEdit_ && !g_helpDialogOpen) {
+        const KBDLLHOOKSTRUCT* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        if (info->vkCode == VK_F2) {
+            POINT point{};
+            GetCursorPos(&point);
+            HWND under = WindowFromPoint(point);
+            bool onGrid = under == hookApp_->window_ ||
+                (under && GetAncestor(under, GA_ROOT) == hookApp_->window_) ||
+                (under && GetParent(under) == hookApp_->window_);
+            if (onGrid) {
+                DesktopGrid::HitResult hit = hookApp_->HitTest(point);
+                if (hit.cell && !hit.cell->locked) {
+                    hookApp_->pendingRenameCellId_ = hit.cell->id;
+                    PostMessageW(hookApp_->window_, WM_F2_RENAME, 0, 0);
+                    return 1;
+                }
+            }
+        } else if (info->vkCode == 'H') {
+            bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            if (ctrlDown && !shiftDown && !altDown && !hookApp_->selectedCellId_.empty()) {
+                POINT point{};
+                GetCursorPos(&point);
+                HWND under = WindowFromPoint(point);
+                bool onGrid = under == hookApp_->window_ ||
+                    (under && GetAncestor(under, GA_ROOT) == hookApp_->window_) ||
+                    (under && GetParent(under) == hookApp_->window_);
+                if (onGrid) {
+                    DesktopGrid::HitResult hit = hookApp_->HitTest(point);
+                    if (hit.cell && hit.cell->id == hookApp_->selectedCellId_) {
+                        PostMessageW(hookApp_->window_, WM_TOGGLE_HIDE, 0, 0);
+                        return 1;
+                    }
+                }
             }
         }
     }
@@ -3128,6 +3636,15 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
         return 0;
     case WM_ROOT_RENAMED:
         if (app->rootWatcher_) app->OnRootFolderRenamed(app->rootWatcher_->TakeRenamedName());
+        return 0;
+    case WM_F2_RENAME: {
+        std::wstring id = std::move(app->pendingRenameCellId_);
+        app->pendingRenameCellId_.clear();
+        if (!id.empty()) app->RenameCell(id);
+        return 0;
+    }
+    case WM_TOGGLE_HIDE:
+        if (app->showAll_) app->ToggleVisibility();
         return 0;
     case WM_CTLCOLOREDIT:
         if (app->renameEdit_ && reinterpret_cast<HWND>(lParam) == app->renameEdit_) {

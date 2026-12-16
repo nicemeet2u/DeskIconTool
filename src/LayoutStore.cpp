@@ -488,10 +488,38 @@ std::wstring ConfigFilePath() {
     return LayoutStore::NormalizeRootPath(appData) + L"\\DeskIconTool\\config.json";
 }
 
-std::wstring ReadConfigRootPath(const std::wstring& configPath) {
-    if (configPath.empty()) return {};
+constexpr unsigned CONFIG_BORDER_START = 1u << 0;
+constexpr unsigned CONFIG_BORDER_END = 1u << 1;
+constexpr unsigned CONFIG_BACKGROUND_TRANSPARENCY = 1u << 2;
+constexpr unsigned CONFIG_APPEARANCE_ALL = (1u << 3) - 1u;
+
+bool StartupRegistryPresent() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
+    wchar_t buffer[16]{};
+    DWORD size = sizeof(buffer);
+    DWORD type = 0;
+    LONG result = RegQueryValueExW(key, L"DeskIconTool", nullptr, &type, reinterpret_cast<LPBYTE>(buffer), &size);
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS && type == REG_SZ && buffer[0] != L'\0';
+}
+
+struct AppConfig {
+    std::wstring rootPath;
+    int startupDelaySeconds = LayoutStore::DefaultStartupDelaySeconds;
+    COLORREF borderStart = RGB(255, 200, 222);
+    COLORREF borderEnd = RGB(246, 162, 198);
+    int backgroundTransparency = 90;
+    bool startupEnabled = false;
+    unsigned appearanceMask = 0;
+};
+
+AppConfig ReadConfig(const std::wstring& configPath) {
+    AppConfig config;
+    config.startupEnabled = StartupRegistryPresent();
+    if (configPath.empty()) return config;
     std::ifstream stream(configPath, std::ios::binary);
-    if (!stream) return {};
+    if (!stream) return config;
     std::string bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
     if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF &&
         static_cast<unsigned char>(bytes[1]) == 0xBB && static_cast<unsigned char>(bytes[2]) == 0xBF) {
@@ -499,13 +527,40 @@ std::wstring ReadConfigRootPath(const std::wstring& configPath) {
     }
     try {
         Json root = Json::Parse(FromUtf8(bytes));
-        return LayoutStore::NormalizeRootPath(root.GetString(L"rootPath"));
+        config.rootPath = LayoutStore::NormalizeRootPath(root.GetString(L"rootPath"));
+        int delay = root.GetInt(L"startupDelaySeconds", LayoutStore::DefaultStartupDelaySeconds);
+        if (delay < 0) delay = 0;
+        if (delay > LayoutStore::MaxStartupDelaySeconds) delay = LayoutStore::MaxStartupDelaySeconds;
+        config.startupDelaySeconds = delay;
+        const Json* value = root.Get(L"startupEnabled");
+        if (value && value->type == Json::Type::Bool) config.startupEnabled = value->boolean;
+        value = root.Get(L"borderStart");
+        if (value && value->type == Json::Type::String) {
+            config.borderStart = ParseColor(value->string, config.borderStart);
+            config.appearanceMask |= CONFIG_BORDER_START;
+        }
+        value = root.Get(L"borderEnd");
+        if (value && value->type == Json::Type::String) {
+            config.borderEnd = ParseColor(value->string, config.borderEnd);
+            config.appearanceMask |= CONFIG_BORDER_END;
+        }
+        value = root.Get(L"backgroundTransparency");
+        if (value && value->type == Json::Type::Number) {
+            int transparency = static_cast<int>(value->number);
+            if (transparency < 0) transparency = 0;
+            if (transparency > 100) transparency = 100;
+            config.backgroundTransparency = transparency;
+            config.appearanceMask |= CONFIG_BACKGROUND_TRANSPARENCY;
+        }
     } catch (const std::exception&) {
-        return {};
+        AppConfig fallback;
+        fallback.startupEnabled = StartupRegistryPresent();
+        return fallback;
     }
+    return config;
 }
 
-bool WriteConfigRootPath(const std::wstring& configPath, const std::wstring& root, std::wstring& error) {
+bool WriteConfig(const std::wstring& configPath, const AppConfig& config, std::wstring& error) {
     if (configPath.empty()) {
         error = L"无法定位配置目录。";
         return false;
@@ -517,15 +572,20 @@ bool WriteConfigRootPath(const std::wstring& configPath, const std::wstring& roo
         error = ErrorText(created);
         return false;
     }
-    Json config = Json::Object();
-    config.object[L"rootPath"] = Json::String(root);
+    Json json = Json::Object();
+    json.object[L"rootPath"] = Json::String(config.rootPath);
+    json.object[L"startupEnabled"] = Json::Bool(config.startupEnabled);
+    json.object[L"startupDelaySeconds"] = Json::Number(static_cast<double>(config.startupDelaySeconds));
+    json.object[L"borderStart"] = Json::String(ColorText(config.borderStart));
+    json.object[L"borderEnd"] = Json::String(ColorText(config.borderEnd));
+    json.object[L"backgroundTransparency"] = Json::Number(static_cast<double>(config.backgroundTransparency));
     std::wstring temp = configPath + L".tmp";
     std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
     if (!stream) {
         error = L"无法写入配置文件。";
         return false;
     }
-    std::string bytes = ToUtf8(config.Dump());
+    std::string bytes = ToUtf8(json.Dump());
     stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     stream.close();
     if (stream.fail()) {
@@ -605,10 +665,31 @@ void NormalizeRect(RECT& rect) {
 
 LayoutStore::LayoutStore() {
     configPath_ = ConfigFilePath();
-    std::wstring configured = ReadConfigRootPath(configPath_);
-    root_ = configured.empty() ? DefaultCellRoot() : configured;
+    AppConfig config = ReadConfig(configPath_);
+    root_ = config.rootPath.empty() ? DefaultCellRoot() : config.rootPath;
+    startupDelaySeconds_ = config.startupDelaySeconds;
+    startupEnabled_ = config.startupEnabled;
+    configAppearanceMask_ = config.appearanceMask;
+    borderStart_ = config.borderStart;
+    borderEnd_ = config.borderEnd;
+    backgroundTransparency_ = config.backgroundTransparency;
     layoutPath_ = JoinPath(root_, L"layout.json");
     SHCreateDirectoryExW(nullptr, root_.c_str(), nullptr);
+}
+
+bool LayoutStore::WriteConfigTo(const std::wstring& root, std::wstring& error) const {
+    AppConfig config;
+    config.rootPath = root;
+    config.startupDelaySeconds = startupDelaySeconds_;
+    config.borderStart = borderStart_;
+    config.borderEnd = borderEnd_;
+    config.backgroundTransparency = backgroundTransparency_;
+    config.startupEnabled = startupEnabled_;
+    return WriteConfig(configPath_, config, error);
+}
+
+bool LayoutStore::SaveConfig(std::wstring& error) const {
+    return WriteConfigTo(root_, error);
 }
 
 std::wstring LayoutStore::NormalizeRootPath(const std::wstring& path) {
@@ -688,7 +769,7 @@ bool LayoutStore::ChangeRootPath(const std::wstring& destinationParent, std::wst
     layoutPath_ = JoinPath(target, L"layout.json");
     bool layoutSaved = Save();
     std::wstring configError;
-    bool configSaved = layoutSaved && WriteConfigRootPath(configPath_, target, configError);
+    bool configSaved = layoutSaved && WriteConfigTo(target, configError);
     if (!layoutSaved || !configSaved) {
         for (size_t index = 0; index < cells_.size(); ++index) cells_[index].folder = oldFolders[index];
         root_ = oldRoot;
@@ -743,7 +824,7 @@ bool LayoutStore::RenameRoot(const std::wstring& newName, std::wstring& error) {
     layoutPath_ = JoinPath(target, L"layout.json");
     bool layoutSaved = Save();
     std::wstring configError;
-    bool configSaved = layoutSaved && WriteConfigRootPath(configPath_, target, configError);
+    bool configSaved = layoutSaved && WriteConfigTo(target, configError);
     if (!layoutSaved || !configSaved) {
         for (size_t index = 0; index < cells_.size(); ++index) cells_[index].folder = oldFolders[index];
         root_ = oldRoot;
@@ -779,7 +860,7 @@ bool LayoutStore::AdoptRenamedRoot(const std::wstring& newRoot, std::wstring& er
     layoutPath_ = JoinPath(target, L"layout.json");
     bool layoutSaved = Save();
     std::wstring configError;
-    bool configSaved = layoutSaved && WriteConfigRootPath(configPath_, target, configError);
+    bool configSaved = layoutSaved && WriteConfigTo(target, configError);
     if (!layoutSaved || !configSaved) {
         for (size_t index = 0; index < cells_.size(); ++index) cells_[index].folder = oldFolders[index];
         root_ = oldRoot;
@@ -920,11 +1001,6 @@ bool LayoutStore::DeleteCells(const std::vector<std::wstring>& ids, bool removeE
 
 bool LayoutStore::Load() {
     cells_.clear();
-    borderStart_ = RGB(255, 200, 222);
-    borderEnd_ = RGB(246, 162, 198);
-    borderStartTransparent_ = false;
-    borderEndTransparent_ = false;
-    backgroundTransparency_ = 90;
     std::ifstream stream(layoutPath_, std::ios::binary);
     if (!stream) {
         RECT work{};
@@ -936,6 +1012,8 @@ bool LayoutStore::Load() {
             work.left + (work.right - work.left + 420) / 2,
             work.top + (work.bottom - work.top + 300) / 2 };
         CreateCell(cell);
+        std::wstring error;
+        WriteConfigTo(root_, error);
         return true;
     }
 
@@ -947,11 +1025,15 @@ bool LayoutStore::Load() {
 
     try {
         Json root = Json::Parse(FromUtf8(bytes));
-        borderStart_ = ParseColor(root.GetString(L"borderStart"), RGB(255, 200, 222));
-        borderEnd_ = ParseColor(root.GetString(L"borderEnd"), RGB(246, 162, 198));
-        borderStartTransparent_ = root.GetBool(L"borderStartTransparent", false);
-        borderEndTransparent_ = root.GetBool(L"borderEndTransparent", false);
-        SetBackgroundTransparency(root.GetInt(L"backgroundTransparency", 90));
+        if (!(configAppearanceMask_ & CONFIG_BORDER_START)) {
+            borderStart_ = ParseColor(root.GetString(L"borderStart"), RGB(255, 200, 222));
+        }
+        if (!(configAppearanceMask_ & CONFIG_BORDER_END)) {
+            borderEnd_ = ParseColor(root.GetString(L"borderEnd"), RGB(246, 162, 198));
+        }
+        if (!(configAppearanceMask_ & CONFIG_BACKGROUND_TRANSPARENCY)) {
+            SetBackgroundTransparency(root.GetInt(L"backgroundTransparency", 90));
+        }
         const Json* array = root.Get(L"cells");
         if (!array || array->type != Json::Type::Array) throw std::runtime_error("invalid cells");
         std::set<std::wstring> ids;
@@ -1002,6 +1084,8 @@ bool LayoutStore::Load() {
         cell.rect = { work.left + 40, work.top + 40, work.left + 460, work.top + 340 };
         CreateCell(cell);
     }
+    std::wstring configError;
+    WriteConfigTo(root_, configError);
     return true;
 }
 
@@ -1010,11 +1094,6 @@ bool LayoutStore::Save() const { return SaveTo(layoutPath_); }
 bool LayoutStore::SaveTo(const std::wstring& path) const {
     Json root = Json::Object();
     root.object[L"version"] = Json::Number(1);
-    root.object[L"borderStart"] = Json::String(ColorText(borderStart_));
-    root.object[L"borderEnd"] = Json::String(ColorText(borderEnd_));
-    root.object[L"borderStartTransparent"] = Json::Bool(borderStartTransparent_);
-    root.object[L"borderEndTransparent"] = Json::Bool(borderEndTransparent_);
-    root.object[L"backgroundTransparency"] = Json::Number(backgroundTransparency_);
     Json array = Json::Array();
     for (const auto& cell : cells_) {
         Json value = Json::Object();

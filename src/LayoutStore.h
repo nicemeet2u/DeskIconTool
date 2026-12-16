@@ -44,21 +44,29 @@ public:
 
     std::wstring RootPath() const { return root_; }
     std::wstring LayoutPath() const { return layoutPath_; }
+    std::wstring ConfigPath() const { return configPath_; }
+    static constexpr int DefaultStartupDelaySeconds = 10;
+    static constexpr int MaxStartupDelaySeconds = 3600;
+    int StartupDelaySeconds() const { return startupDelaySeconds_; }
+    void SetStartupDelaySeconds(int value) {
+        if (value < 0) value = 0;
+        if (value > MaxStartupDelaySeconds) value = MaxStartupDelaySeconds;
+        startupDelaySeconds_ = value;
+    }
+    bool SaveConfig(std::wstring& error) const;
+    bool StartupEnabled() const { return startupEnabled_; }
+    void SetStartupEnabled(bool value) { startupEnabled_ = value; }
     COLORREF BorderStart() const { return borderStart_; }
     COLORREF BorderEnd() const { return borderEnd_; }
-    bool BorderStartTransparent() const { return borderStartTransparent_; }
-    bool BorderEndTransparent() const { return borderEndTransparent_; }
     int BackgroundTransparency() const { return backgroundTransparency_; }
     void SetBackgroundTransparency(int value) {
         if (value < 0) value = 0;
         if (value > 100) value = 100;
         backgroundTransparency_ = value;
     }
-    void SetBorderColors(COLORREF start, COLORREF end, bool startTransparent, bool endTransparent) {
+    void SetBorderColors(COLORREF start, COLORREF end) {
         borderStart_ = start;
         borderEnd_ = end;
-        borderStartTransparent_ = startTransparent;
-        borderEndTransparent_ = endTransparent;
     }
 
     GridCell* Find(const std::wstring& id);
@@ -83,15 +91,17 @@ public:
 
 private:
     bool SaveTo(const std::wstring& path) const;
+    bool WriteConfigTo(const std::wstring& root, std::wstring& error) const;
 
     std::wstring root_;
     std::wstring layoutPath_;
     std::wstring configPath_;
     COLORREF borderStart_ = RGB(255, 200, 222);
     COLORREF borderEnd_ = RGB(246, 162, 198);
-    bool borderStartTransparent_ = false;
-    bool borderEndTransparent_ = false;
     int backgroundTransparency_ = 90;
+    int startupDelaySeconds_ = DefaultStartupDelaySeconds;
+    bool startupEnabled_ = false;
+    unsigned configAppearanceMask_ = 0;
     std::vector<GridCell> cells_;
 
 public:

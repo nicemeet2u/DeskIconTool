@@ -18,6 +18,12 @@ add_executable(DeskIconTool WIN32
     img/shuigirl1.ico
 )
 
+add_custom_command(TARGET DeskIconTool POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/help.txt"
+        "$<TARGET_FILE_DIR:DeskIconTool>/help.txt"
+)
+
 target_compile_features(DeskIconTool PRIVATE cxx_std_17)
 target_compile_definitions(DeskIconTool PRIVATE UNICODE _UNICODE)
 target_include_directories(DeskIconTool PRIVATE
