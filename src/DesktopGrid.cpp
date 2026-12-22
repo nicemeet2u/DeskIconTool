@@ -20,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <random>
 
 namespace {
 
@@ -32,9 +33,13 @@ constexpr UINT WM_FINISH_RENAME = WM_APP + 6;
 constexpr UINT WM_ROOT_RENAMED = WM_APP + 7;
 constexpr UINT WM_F2_RENAME = WM_APP + 8;
 constexpr UINT WM_TOGGLE_HIDE = WM_APP + 9;
+constexpr UINT WM_FILE_KEY = WM_APP + 10;
+constexpr UINT WM_THUMBNAIL_READY = WM_APP + 11;
 constexpr UINT_PTR TIMER_STARTUP = 1;
 constexpr UINT_PTR TIMER_REFRESH = 2;
 constexpr UINT_PTR TIMER_ROOT_RENAME = 3;
+constexpr UINT_PTR TIMER_WALLPAPER = 4;
+constexpr UINT_PTR TIMER_THUMBNAIL = 5;
 constexpr UINT ROOT_RENAME_TIMEOUT_MS = 120000;
 constexpr int IDC_BORDER_START_COLOR = 1002;
 constexpr int IDC_BORDER_END_COLOR = 1004;
@@ -43,6 +48,7 @@ constexpr int IDC_HELP_SEARCH = 1010;
 constexpr int IDC_HELP_CONTENT = 1011;
 constexpr int IDC_HELP_STATUS = 1012;
 constexpr int IDC_STARTUP_DELAY_EDIT = 1020;
+constexpr int IDC_WALLPAPER_INTERVAL_EDIT = 1030;
 
 enum Command {
     CMD_NEW_TOP = 0x2000,
@@ -77,10 +83,25 @@ enum Command {
     CMD_SORT_ASCENDING,
     CMD_SORT_DESCENDING,
     CMD_REFRESH,
+    CMD_PASTE,
+    CMD_NEW_FOLDER,
+    CMD_NEW_TEXT,
+    CMD_PROPERTIES,
     CMD_STARTUP_DELAY,
     CMD_CONFIG_FILE,
     CMD_HELP,
-    CMD_EXIT
+    CMD_EXIT,
+    CMD_WALLPAPER_SET,
+    CMD_WALLPAPER_SEQ,
+    CMD_WALLPAPER_RANDOM,
+    CMD_WALLPAPER_FIXED,
+    CMD_WALLPAPER_INTERVAL,
+    CMD_WALLPAPER_PREV,
+    CMD_WALLPAPER_NEXT,
+    CMD_WALLPAPER_REFRESH,
+    CMD_WALLPAPER_CANCEL,
+    CMD_ALLOW_MULTI_WALLPAPERS,
+    CMD_TOGGLE_IMAGE_PREVIEW
 };
 
 const wchar_t* g_colorDialogTitle = nullptr;
@@ -117,6 +138,50 @@ bool PathExists(const std::wstring& path) {
 bool PathIsDirectory(const std::wstring& path) {
     DWORD attributes = GetFileAttributesW(path.c_str());
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool IsWallpaperImage(const std::wstring& path) {
+    size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos) return false;
+    std::wstring extension = LowerCopy(path.substr(dot + 1));
+    static const wchar_t* extensions[] = { L"jpg", L"jpeg", L"jfif", L"png", L"bmp", L"gif", L"tif", L"tiff", L"webp" };
+    for (const wchar_t* item : extensions) {
+        if (extension == item) return true;
+    }
+    return false;
+}
+
+void CollectDirectoryImages(const std::wstring& folder, std::set<std::wstring>& visitedDirs,
+    std::set<std::wstring>& seenFiles, std::vector<std::wstring>& images) {
+    std::vector<std::wstring> pending{ folder };
+    while (!pending.empty()) {
+        std::wstring current = TrimTrailingSlashes(pending.back());
+        pending.pop_back();
+        DWORD attributes = GetFileAttributesW(current.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        if (!visitedDirs.insert(LowerCopy(current)).second) continue;
+        WIN32_FIND_DATAW data{};
+        std::wstring pattern = current + L"\\*";
+        HANDLE find = FindFirstFileExW(pattern.c_str(), FindExInfoStandard, &data, FindExSearchNameMatch,
+            nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (find == INVALID_HANDLE_VALUE) continue;
+        do {
+            std::wstring name = data.cFileName;
+            if (name == L"." || name == L"..") continue;
+            std::wstring path = current + L"\\" + name;
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) pending.push_back(path);
+            } else if (IsWallpaperImage(name) && seenFiles.insert(LowerCopy(path)).second) {
+                images.push_back(path);
+            }
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+}
+
+std::mt19937& WallpaperRandom() {
+    static std::mt19937 generator(std::random_device{}());
+    return generator;
 }
 
 std::wstring FileName(const std::wstring& path) {
@@ -362,6 +427,55 @@ Gdiplus::Bitmap* LoadShellIcon(const std::wstring& path, int size) {
     }
     delete source;
     return scaled;
+}
+
+std::wstring ThumbnailCacheKey(const std::wstring& path, ULONGLONG version, int size) {
+    return path + L"|" + std::to_wstring(version) + L"|" + std::to_wstring(size);
+}
+
+bool LoadThumbnailPixels(const std::wstring& path, int size, std::vector<BYTE>& pixels, int& width, int& height) {
+    IShellItemImageFactory* factory = nullptr;
+    HRESULT hr = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&factory));
+    if (FAILED(hr) || !factory) return false;
+    SIZE requested{ size, size };
+    HBITMAP bitmap = nullptr;
+    hr = factory->GetImage(requested, SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT, &bitmap);
+    factory->Release();
+    if (FAILED(hr) || !bitmap) return false;
+    BITMAP info{};
+    if (!GetObjectW(bitmap, sizeof(info), &info) || info.bmWidth <= 0 || info.bmHeight <= 0) {
+        DeleteObject(bitmap);
+        return false;
+    }
+    width = info.bmWidth;
+    height = info.bmHeight;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+    HDC dc = GetDC(nullptr);
+    int lines = dc ? GetDIBits(dc, bitmap, 0, static_cast<UINT>(height), pixels.data(), &bmi, DIB_RGB_COLORS) : 0;
+    if (dc) ReleaseDC(nullptr, dc);
+    DeleteObject(bitmap);
+    if (lines == 0) {
+        pixels.clear();
+        return false;
+    }
+    bool hasAlpha = false;
+    for (size_t index = 3; index < pixels.size(); index += 4) {
+        if (pixels[index] != 0) {
+            hasAlpha = true;
+            break;
+        }
+    }
+    if (!hasAlpha) {
+        for (size_t index = 3; index < pixels.size(); index += 4) pixels[index] = 255;
+    }
+    return true;
 }
 
 } // namespace
@@ -762,6 +876,55 @@ struct StartupDelayDialogContext {
     bool confirmed = false;
 };
 
+struct WallpaperIntervalDialogContext {
+    int minutes = LayoutStore::DefaultWallpaperIntervalMinutes;
+    bool confirmed = false;
+};
+
+LRESULT CALLBACK WallpaperIntervalDialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* context = reinterpret_cast<WallpaperIntervalDialogContext*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        context = reinterpret_cast<WallpaperIntervalDialogContext*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(context));
+    }
+    if (!context) return DefWindowProcW(window, message, wParam, lParam);
+    switch (message) {
+    case WM_COMMAND: {
+        UINT id = LOWORD(wParam);
+        if (id == IDOK) {
+            wchar_t text[16]{};
+            GetWindowTextW(GetDlgItem(window, IDC_WALLPAPER_INTERVAL_EDIT), text, 16);
+            int minutes = _wtoi(text);
+            if (minutes < 1) minutes = 1;
+            if (minutes > LayoutStore::MaxWallpaperIntervalMinutes) minutes = LayoutStore::MaxWallpaperIntervalMinutes;
+            context->minutes = minutes;
+            context->confirmed = true;
+            DestroyWindow(window);
+            return 0;
+        }
+        if (id == IDCANCEL) {
+            DestroyWindow(window);
+            return 0;
+        }
+        break;
+    }
+    case WM_KEYDOWN:
+        if (wParam == VK_RETURN) {
+            SendMessageW(window, WM_COMMAND, IDOK, 0);
+            return 0;
+        }
+        if (wParam == VK_ESCAPE) {
+            SendMessageW(window, WM_COMMAND, IDCANCEL, 0);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(window);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
 LRESULT CALLBACK StartupDelayDialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     auto* context = reinterpret_cast<StartupDelayDialogContext*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
@@ -872,6 +1035,7 @@ bool DesktopGrid::Initialize(bool delayedStartup) {
 
     dropTarget_ = std::make_unique<DropTarget>(*this);
     RegisterDragDrop(window_, dropTarget_.get());
+    StartThumbnailWorker();
     SetStartupEnabled(store_.StartupEnabled());
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     AddTray();
@@ -913,7 +1077,10 @@ void DesktopGrid::Shutdown() {
         KillTimer(window_, TIMER_STARTUP);
         KillTimer(window_, TIMER_REFRESH);
         KillTimer(window_, TIMER_ROOT_RENAME);
+        KillTimer(window_, TIMER_WALLPAPER);
+        KillTimer(window_, TIMER_THUMBNAIL);
     }
+    StopThumbnailWorker();
     StopAllWatchers();
     StopRootWatcher();
     ReleaseRootLock();
@@ -952,6 +1119,11 @@ void DesktopGrid::Shutdown() {
     window_ = nullptr;
     desktopHost_ = nullptr;
     views_.clear();
+    thumbnailCache_.clear();
+    thumbnailCacheOrder_.clear();
+    thumbnailPending_.clear();
+    thumbnailFailed_.clear();
+    thumbnailRedrawPending_ = false;
     DestroySurface();
     drawObjects_.reset();
     if (gdiplusToken_) {
@@ -962,6 +1134,7 @@ void DesktopGrid::Shutdown() {
     UnregisterClassW(L"DeskIconToolBorderDialog", instance_);
     UnregisterClassW(L"DeskIconToolHelpDialog", instance_);
     UnregisterClassW(L"DeskIconToolStartupDelayDialog", instance_);
+    UnregisterClassW(L"DeskIconToolWallpaperIntervalDialog", instance_);
     started_ = false;
     moveCellId_.clear();
     resizeCellId_.clear();
@@ -986,6 +1159,12 @@ void DesktopGrid::Shutdown() {
     drawStart_ = {};
     drawEnd_ = {};
     suppressRightClickUntil_ = 0;
+    wallpaperPlaylist_.clear();
+    wallpaperIndex_ = 0;
+    wallpaperAllFixed_ = false;
+    wallpaperHasRandom_ = false;
+    currentWallpaperPath_.clear();
+    lastWallpaperCellId_.clear();
 }
 
 void DesktopGrid::StartGrid() {
@@ -1015,6 +1194,8 @@ void DesktopGrid::StartGrid() {
     AcquireRootLock();
     RebuildRegion();
     Redraw();
+    EnforceWallpaperLimit();
+    RebuildWallpaper();
     if (showAll_ && window_) {
         ShowWindow(window_, SW_SHOWNOACTIVATE);
         SetWindowPos(window_, HWND_TOP, 0, 0, 0, 0,
@@ -1269,10 +1450,12 @@ void DesktopGrid::RefreshCell(const std::wstring& id) {
     view->sizes.reserve(entries.size());
     view->dates.reserve(entries.size());
     view->listWidths.reserve(entries.size());
+    view->versions.reserve(entries.size());
     view->icons.resize(entries.size());
     view->iconLoaded.assign(entries.size(), 0);
     for (const auto& entry : entries) {
         view->files.push_back(entry.path);
+        view->versions.push_back(entry.writeTime);
         view->sizes.push_back(entry.directory ? std::wstring{} : FormatFileSize(entry.size));
         FILETIME fileTime{};
         fileTime.dwLowDateTime = static_cast<DWORD>(entry.writeTime & 0xFFFFFFFFULL);
@@ -1281,6 +1464,7 @@ void DesktopGrid::RefreshCell(const std::wstring& id) {
         view->listWidths.push_back((std::max)(96, TextPixelWidth(FileName(entry.path), 11) + 38));
     }
     views_[id] = std::move(view);
+    thumbnailFailed_.clear();
     if (selectedCellId_ == id && selectedFile_ >= views_[id]->files.size()) selectedFile_ = static_cast<size_t>(-1);
 }
 
@@ -1339,6 +1523,161 @@ std::shared_ptr<Gdiplus::Bitmap> DesktopGrid::GetIcon(const std::wstring& path, 
     std::shared_ptr<Gdiplus::Bitmap> icon(LoadShellIcon(path, size));
     iconCache_[key] = icon;
     return icon;
+}
+
+void DesktopGrid::StartThumbnailWorker() {
+    if (thumbnailWorker_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lock(thumbnailMutex_);
+        thumbnailStop_ = false;
+        thumbnailRequests_.clear();
+        thumbnailResults_.clear();
+    }
+    thumbnailWorker_ = std::thread(&DesktopGrid::ThumbnailWorkerLoop, this);
+}
+
+void DesktopGrid::StopThumbnailWorker() {
+    if (thumbnailWorker_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(thumbnailMutex_);
+            thumbnailStop_ = true;
+            thumbnailRequests_.clear();
+        }
+        thumbnailCv_.notify_all();
+        thumbnailWorker_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(thumbnailMutex_);
+        thumbnailStop_ = false;
+        thumbnailRequests_.clear();
+        thumbnailResults_.clear();
+    }
+}
+
+void DesktopGrid::ThumbnailWorkerLoop() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    while (true) {
+        ThumbnailRequest request;
+        {
+            std::unique_lock<std::mutex> lock(thumbnailMutex_);
+            thumbnailCv_.wait(lock, [&]() { return thumbnailStop_ || !thumbnailRequests_.empty(); });
+            if (thumbnailStop_) break;
+            request = std::move(thumbnailRequests_.front());
+            thumbnailRequests_.pop_front();
+        }
+        ThumbnailResult result;
+        result.key = std::move(request.key);
+        result.size = request.size;
+        LoadThumbnailPixels(request.path, request.size, result.pixels, result.width, result.height);
+        {
+            std::lock_guard<std::mutex> lock(thumbnailMutex_);
+            thumbnailResults_.push_back(std::move(result));
+        }
+        if (window_) PostMessageW(window_, WM_THUMBNAIL_READY, 0, 0);
+    }
+    CoUninitialize();
+}
+
+bool DesktopGrid::RequestThumbnail(const std::wstring& path, ULONGLONG version, int size) {
+    if (!thumbnailWorker_.joinable()) return false;
+    std::wstring key = ThumbnailCacheKey(path, version, size);
+    if (thumbnailCache_.count(key) || thumbnailPending_.count(key) || thumbnailFailed_.count(key)) return false;
+    if (thumbnailPending_.size() >= MaxPendingThumbnails) return false;
+    thumbnailPending_.insert(key);
+    {
+        std::lock_guard<std::mutex> lock(thumbnailMutex_);
+        thumbnailRequests_.push_back(ThumbnailRequest{ key, path, size });
+    }
+    thumbnailCv_.notify_one();
+    return true;
+}
+
+std::shared_ptr<Gdiplus::Bitmap> DesktopGrid::FindThumbnail(const std::wstring& path, ULONGLONG version, int size) const {
+    auto it = thumbnailCache_.find(ThumbnailCacheKey(path, version, size));
+    return it == thumbnailCache_.end() ? nullptr : it->second;
+}
+
+void DesktopGrid::StoreThumbnail(const std::wstring& key, std::shared_ptr<Gdiplus::Bitmap> bitmap) {
+    auto existing = thumbnailCache_.find(key);
+    if (existing != thumbnailCache_.end()) {
+        existing->second = std::move(bitmap);
+        return;
+    }
+    thumbnailCache_[key] = std::move(bitmap);
+    thumbnailCacheOrder_.push_back(key);
+    while (thumbnailCacheOrder_.size() > MaxThumbnailCacheEntries) {
+        std::wstring oldest = std::move(thumbnailCacheOrder_.front());
+        thumbnailCacheOrder_.pop_front();
+        thumbnailCache_.erase(oldest);
+    }
+}
+
+void DesktopGrid::ApplyThumbnailResults() {
+    std::vector<ThumbnailResult> results;
+    {
+        std::lock_guard<std::mutex> lock(thumbnailMutex_);
+        results.swap(thumbnailResults_);
+    }
+    if (results.empty()) return;
+    bool previewEnabled = store_.PreviewImagesEnabled();
+    bool redraw = false;
+    for (auto& result : results) {
+        thumbnailPending_.erase(result.key);
+        if (!previewEnabled) continue;
+        size_t expected = result.width > 0 && result.height > 0
+            ? static_cast<size_t>(result.width) * static_cast<size_t>(result.height) * 4 : 0;
+        if (expected == 0 || result.pixels.size() < expected) {
+            thumbnailFailed_.insert(result.key);
+            continue;
+        }
+        auto bitmap = std::make_shared<Gdiplus::Bitmap>(result.width, result.height, PixelFormat32bppPARGB);
+        if (bitmap->GetLastStatus() != Gdiplus::Ok) {
+            thumbnailFailed_.insert(result.key);
+            continue;
+        }
+        Gdiplus::Rect rect(0, 0, result.width, result.height);
+        Gdiplus::BitmapData data{};
+        if (bitmap->LockBits(&rect, Gdiplus::ImageLockModeWrite, PixelFormat32bppPARGB, &data) != Gdiplus::Ok) {
+            thumbnailFailed_.insert(result.key);
+            continue;
+        }
+        size_t rowBytes = static_cast<size_t>(result.width) * 4;
+        BYTE* destination = static_cast<BYTE*>(data.Scan0);
+        for (int row = 0; row < result.height; ++row) {
+            memcpy(destination + static_cast<ptrdiff_t>(row) * data.Stride,
+                result.pixels.data() + static_cast<size_t>(row) * rowBytes, rowBytes);
+        }
+        bitmap->UnlockBits(&data);
+        StoreThumbnail(result.key, std::move(bitmap));
+        thumbnailFailed_.erase(result.key);
+        redraw = true;
+    }
+    if (redraw && !thumbnailRedrawPending_ && window_ && IsWindow(window_)) {
+        thumbnailRedrawPending_ = true;
+        SetTimer(window_, TIMER_THUMBNAIL, 50, nullptr);
+    }
+}
+
+void DesktopGrid::ToggleImagePreview() {
+    bool enabled = !store_.PreviewImagesEnabled();
+    store_.SetPreviewImagesEnabled(enabled);
+    std::wstring error;
+    if (!store_.SaveConfig(error)) {
+        MessageBoxW(window_, (L"保存配置失败：" + error).c_str(), L"格子收纳", MB_OK | MB_ICONWARNING);
+    }
+    thumbnailCache_.clear();
+    thumbnailCacheOrder_.clear();
+    thumbnailFailed_.clear();
+    if (!enabled) {
+        {
+            std::lock_guard<std::mutex> lock(thumbnailMutex_);
+            thumbnailRequests_.clear();
+        }
+        thumbnailPending_.clear();
+    }
+    if (window_ && IsWindow(window_)) KillTimer(window_, TIMER_THUMBNAIL);
+    thumbnailRedrawPending_ = false;
+    Redraw();
 }
 
 void DesktopGrid::ReleaseIcons(const std::set<std::wstring>& keepViews) {
@@ -1693,8 +2032,11 @@ DesktopGrid::HitResult DesktopGrid::HitTest(POINT point) {
         }
         if (PtInRect(&side, point)) {
             auto entries = MenuCells(*cell);
+            int scroll = MenuScrollValue(*cell);
+            int topBase = static_cast<int>(side.top) + 4 - scroll;
             for (size_t index = 0; index < entries.size(); ++index) {
-                RECT item = MenuItemRect(*cell, index);
+                int top = topBase + static_cast<int>(index) * 28;
+                RECT item{ side.left + 4, top, side.right - 4, top + 26 };
                 if (item.top >= side.bottom) break;
                 if (item.bottom <= side.top) continue;
                 if (PtInRect(&item, point)) {
@@ -1903,10 +2245,13 @@ void DesktopGrid::DrawCell(Gdiplus::Graphics& graphics, const GridCell& cell) {
 
             int rootDepth = Depth(cell);
             auto entries = MenuCells(cell);
+            int menuScroll = MenuScrollValue(cell);
+            int topBase = static_cast<int>(side.top) + 4 - menuScroll;
             Gdiplus::GraphicsState sideState = graphics.Save();
             graphics.SetClip(&sidePath, Gdiplus::CombineModeIntersect);
             for (size_t index = 0; index < entries.size(); ++index) {
-                RECT item = MenuItemRect(cell, index);
+                int top = topBase + static_cast<int>(index) * 28;
+                RECT item{ side.left + 4, top, side.right - 4, top + 26 };
                 if (item.top >= side.bottom) break;
                 if (item.bottom <= side.top) continue;
                 const GridCell* entry = entries[index];
@@ -1988,6 +2333,23 @@ void DesktopGrid::DrawCell(Gdiplus::Graphics& graphics, const GridCell& cell) {
                     contentRect.GetRight() - 2, contentRect.Y + 23);
             }
             GridLayout gridLayout = GridLayoutFor(mode);
+            const bool previewEnabled = store_.PreviewImagesEnabled();
+            const int fileIconSize = FileIconSize(mode);
+            auto drawImage = [&](Gdiplus::Image* image, const Gdiplus::RectF& target, bool thumbnail) {
+                if (!image) return;
+                if (!thumbnail) {
+                    graphics.DrawImage(image, target);
+                    return;
+                }
+                float imageWidth = static_cast<float>(image->GetWidth());
+                float imageHeight = static_cast<float>(image->GetHeight());
+                if (imageWidth <= 0.0f || imageHeight <= 0.0f) return;
+                float scale = (std::min)(target.Width / imageWidth, target.Height / imageHeight);
+                float width = imageWidth * scale;
+                float height = imageHeight * scale;
+                graphics.DrawImage(image, Gdiplus::RectF(target.X + (target.Width - width) / 2.0f,
+                    target.Y + (target.Height - height) / 2.0f, width, height));
+            };
             RECT viewport = content;
             Gdiplus::RectF viewportRect = contentRect;
             if (mode == CellViewMode::Details) {
@@ -2015,28 +2377,36 @@ void DesktopGrid::DrawCell(Gdiplus::Graphics& graphics, const GridCell& cell) {
                     AddRoundRect(selectionPath, itemRect, mode == CellViewMode::List || mode == CellViewMode::Details ? 4.0f : 6.0f);
                     graphics.FillPath(&d.selectionBrush, &selectionPath);
                 }
+                std::shared_ptr<Gdiplus::Bitmap> thumbnail;
+                bool usingThumbnail = false;
                 Gdiplus::Image* image = nullptr;
                 if (index < cellView.icons.size()) {
                     if (!cellView.iconLoaded[index] && showAll_) {
-                        cellView.icons[index] = GetIcon(cellView.files[index], FileIconSize(mode));
+                        cellView.icons[index] = GetIcon(cellView.files[index], fileIconSize);
                         cellView.iconLoaded[index] = 1;
                     }
                     image = cellView.icons[index].get();
+                    if (previewEnabled && showAll_ && IsWallpaperImage(cellView.files[index])) {
+                        ULONGLONG version = index < cellView.versions.size() ? cellView.versions[index] : 0;
+                        thumbnail = FindThumbnail(cellView.files[index], version, fileIconSize);
+                        if (thumbnail) {
+                            image = thumbnail.get();
+                            usingThumbnail = true;
+                        } else {
+                            RequestThumbnail(cellView.files[index], version, fileIconSize);
+                        }
+                    }
                 }
                 std::wstring name = FileName(cellView.files[index]);
                 if (mode == CellViewMode::List) {
-                    if (image) {
-                        graphics.DrawImage(image, Gdiplus::RectF(
-                            itemRect.X + 6.0f, itemRect.Y + (itemRect.Height - 16.0f) / 2.0f, 16.0f, 16.0f));
-                    }
+                    drawImage(image, Gdiplus::RectF(
+                        itemRect.X + 6.0f, itemRect.Y + (itemRect.Height - 16.0f) / 2.0f, 16.0f, 16.0f), usingThumbnail);
                     graphics.DrawString(name.c_str(), -1, &d.fileFont,
                         Gdiplus::RectF(itemRect.X + 26.0f, itemRect.Y, itemRect.Width - 30.0f, itemRect.Height),
                         &d.nearFormat, &d.textBrush);
                 } else if (mode == CellViewMode::Details) {
-                    if (image) {
-                        graphics.DrawImage(image, Gdiplus::RectF(
-                            itemRect.X + 4.0f, itemRect.Y + (itemRect.Height - 16.0f) / 2.0f, 16.0f, 16.0f));
-                    }
+                    drawImage(image, Gdiplus::RectF(
+                        itemRect.X + 4.0f, itemRect.Y + (itemRect.Height - 16.0f) / 2.0f, 16.0f, 16.0f), usingThumbnail);
                     graphics.DrawString(name.c_str(), -1, &d.fileFont,
                         Gdiplus::RectF(static_cast<float>(detailsColumns.nameLeft - virtualScreen_.left),
                             itemRect.Y, static_cast<float>(detailsColumns.nameWidth), itemRect.Height),
@@ -2056,12 +2426,10 @@ void DesktopGrid::DrawCell(Gdiplus::Graphics& graphics, const GridCell& cell) {
                             &d.farFormat, &d.mutedBrush);
                     }
                 } else {
-                    if (image) {
-                        float iconX = itemRect.X + (itemRect.Width - gridLayout.iconSize) / 2.0f;
-                        float iconY = itemRect.Y + gridLayout.iconTop;
-                        graphics.DrawImage(image, Gdiplus::RectF(iconX, iconY,
-                            static_cast<float>(gridLayout.iconSize), static_cast<float>(gridLayout.iconSize)));
-                    }
+                    float iconX = itemRect.X + (itemRect.Width - gridLayout.iconSize) / 2.0f;
+                    float iconY = itemRect.Y + gridLayout.iconTop;
+                    drawImage(image, Gdiplus::RectF(iconX, iconY,
+                        static_cast<float>(gridLayout.iconSize), static_cast<float>(gridLayout.iconSize)), usingThumbnail);
                     graphics.DrawString(name.c_str(), -1, &d.fileFont,
                         Gdiplus::RectF(itemRect.X, itemRect.Y + gridLayout.textTop,
                             itemRect.Width, static_cast<float>(gridLayout.textHeight)),
@@ -2368,7 +2736,7 @@ void DesktopGrid::FinishDrawCell() {
 
 void DesktopGrid::RenameCell(const std::wstring& id) {
     GridCell* cell = store_.Find(id);
-    if (!cell || cell->locked) return;
+    if (!cell || (cell->locked && renameFilePath_.empty())) return;
     if (renameEdit_) FinishInlineRename(true);
 
     const GridCell* root = cell;
@@ -2380,7 +2748,24 @@ void DesktopGrid::RenameCell(const std::wstring& id) {
 
     RECT editRect{};
     int fontPx = 14;
-    if (root != cell && HasChildMenu(*root)) {
+    std::wstring text = cell->name;
+    if (!renameFilePath_.empty()) {
+        size_t total = 0;
+        auto view = views_.find(cell->id);
+        if (view != views_.end()) total = view->second->files.size();
+        RECT item = FileRect(*cell, cell->viewMode, renameFile_, total);
+        if (cell->viewMode == CellViewMode::List || cell->viewMode == CellViewMode::Details) {
+            editRect = { item.left + 24, item.top, item.left + 200, item.bottom };
+        } else {
+            GridLayout layout = GridLayoutFor(cell->viewMode);
+            int width = (std::max)(100, static_cast<int>(item.right - item.left));
+            int left = (item.left + item.right - width) / 2;
+            int top = item.top + layout.textTop - 2;
+            editRect = { left, top, left + width, top + 22 };
+        }
+        text = FileName(renameFilePath_);
+        fontPx = 11;
+    } else if (root != cell && HasChildMenu(*root)) {
         auto entries = MenuCells(*root);
         size_t index = entries.size();
         for (size_t i = 0; i < entries.size(); ++i) {
@@ -2437,12 +2822,13 @@ void DesktopGrid::RenameCell(const std::wstring& id) {
         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     if (!renameEditBrush_) renameEditBrush_ = CreateSolidBrush(RGB(58, 61, 70));
     renameCellId_ = id;
-    renameEdit_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"EDIT", cell->name.c_str(),
+    renameEdit_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"EDIT", text.c_str(),
         WS_POPUP | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
         editRect.left, editRect.top, editRect.right - editRect.left, editRect.bottom - editRect.top,
         window_, nullptr, instance_, nullptr);
     if (!renameEdit_) {
         renameCellId_.clear();
+        renameFilePath_.clear();
         if (renameEditFont_) {
             DeleteObject(renameEditFont_);
             renameEditFont_ = nullptr;
@@ -2470,6 +2856,7 @@ void DesktopGrid::FinishInlineRename(bool commit) {
     if (!renameEdit_) return;
     HWND edit = renameEdit_;
     std::wstring id = renameCellId_;
+    std::wstring filePath = renameFilePath_;
     std::wstring text;
     if (commit && IsWindow(edit)) {
         int length = GetWindowTextLengthW(edit);
@@ -2481,6 +2868,7 @@ void DesktopGrid::FinishInlineRename(bool commit) {
     }
     renameEdit_ = nullptr;
     renameCellId_.clear();
+    renameFilePath_.clear();
     if (IsWindow(edit)) {
         if (renameEditProc_) {
             SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(renameEditProc_));
@@ -2494,6 +2882,21 @@ void DesktopGrid::FinishInlineRename(bool commit) {
         renameEditFont_ = nullptr;
     }
     GridCell* cell = store_.Find(id);
+    if (!filePath.empty()) {
+        if (commit && cell && text != FileName(filePath)) {
+            std::wstring target = cell->folder + L"\\" + text;
+            if (!LayoutStore::IsValidName(text)) {
+                MessageBoxW(window_, L"文件名不能为空，且不能包含 \\ / : * ? \" < > |。", L"格子收纳", MB_OK | MB_ICONWARNING);
+            } else if (PathExists(target) && LowerCopy(target) != LowerCopy(filePath)) {
+                MessageBoxW(window_, L"此位置已存在同名文件。", L"格子收纳", MB_OK | MB_ICONWARNING);
+            } else if (!MoveFileExW(filePath.c_str(), target.c_str(), 0)) {
+                MessageBoxW(window_, (L"重命名失败：" + ErrorText(GetLastError())).c_str(), L"格子收纳", MB_OK | MB_ICONWARNING);
+            }
+        }
+        if (cell) RefreshCell(id);
+        Redraw();
+        return;
+    }
     if (!commit || !cell || cell->locked) {
         Redraw();
         return;
@@ -2510,6 +2913,7 @@ void DesktopGrid::FinishInlineRename(bool commit) {
     }
     StartWatcher(*cell);
     RefreshCell(id);
+    if (IsWallpaperAffected(id)) RebuildWallpaper();
     Redraw();
 }
 
@@ -2548,12 +2952,14 @@ void DesktopGrid::DeleteCell(const std::wstring& id) {
     if (!cell || cell->locked) return;
     std::vector<std::wstring> ids{ id };
     CollectDescendants(id, ids);
+    bool wallpaperChanged = false;
     for (const auto& item : ids) {
         GridCell* removing = store_.Find(item);
         if (removing && removing->locked) {
             MessageBoxW(window_, L"子格子中有锁定格子，请先解锁。", L"格子收纳", MB_OK | MB_ICONWARNING);
             return;
         }
+        if (removing && removing->wallpaper) wallpaperChanged = true;
     }
     int answer = MessageBoxW(window_,
         L"只删除格子配置，文件会保留。\n\n是：同时删除空文件夹\n否：保留所有文件夹\n取消：不删除",
@@ -2583,7 +2989,9 @@ void DesktopGrid::DeleteCell(const std::wstring& id) {
         if (menuScrollDragId_ == item) menuScrollDragId_.clear();
         if (contentScrollDragId_ == item) contentScrollDragId_.clear();
         if (contextViewCellId_ == item) contextViewCellId_.clear();
+        if (lastWallpaperCellId_ == item) lastWallpaperCellId_.clear();
     }
+    if (wallpaperChanged) RebuildWallpaper();
     Redraw();
 }
 
@@ -2712,10 +3120,21 @@ void DesktopGrid::ShowGridMenu(POINT point) {
         if (inContent) contextViewUniform_ = false;
     }
     contextFile_ = hit.file;
+    bool activateChild = false;
     if (cell) {
+        size_t file = hit.file;
+        if (hit.area == HitArea::ChildItem && hit.target) {
+            const GridCell* active = ActiveViewCell(*cell);
+            if (!active || active->id != hit.target->id) {
+                SelectActiveView(cell->id, hit.target->id);
+                activateChild = true;
+            }
+            file = static_cast<size_t>(-1);
+        }
+        bool changed = activateChild || selectedCellId_ != cell->id || selectedFile_ != file;
         selectedCellId_ = cell->id;
-        selectedFile_ = hit.file;
-        Redraw();
+        selectedFile_ = file;
+        if (changed) Redraw();
     }
 
     if (target && contextFile_ != static_cast<size_t>(-1)) {
@@ -2730,9 +3149,49 @@ void DesktopGrid::ShowGridMenu(POINT point) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     if (target) {
-        if (!inContent) AppendMenuW(menu, MF_STRING, CMD_NEW_CHILD, L"新建子格子");
-        AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER, L"打开格子文件夹");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        if (inContent) {
+            AppendMenuW(menu, MF_STRING | (IsClipboardFormatAvailable(CF_HDROP) ? 0 : MF_GRAYED), CMD_PASTE, L"粘贴");
+            HMENU newMenu = CreatePopupMenu();
+            if (newMenu) {
+                AppendMenuW(newMenu, MF_STRING, CMD_NEW_FOLDER, L"文件夹");
+                AppendMenuW(newMenu, MF_STRING, CMD_NEW_TEXT, L"文本文档");
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(newMenu), L"新建");
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        } else {
+            AppendMenuW(menu, MF_STRING, CMD_NEW_CHILD, L"新建子格子");
+            AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER, L"打开格子文件夹");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            if (target->wallpaper) {
+                HMENU wallpaperMenu = CreatePopupMenu();
+                if (wallpaperMenu) {
+                    HMENU playMenu = CreatePopupMenu();
+                    if (playMenu) {
+                        AppendMenuW(playMenu, MF_STRING |
+                            (target->wallpaperMode == WallpaperMode::Sequential ? MF_CHECKED : 0),
+                            CMD_WALLPAPER_SEQ, L"顺序播放");
+                        AppendMenuW(playMenu, MF_STRING |
+                            (target->wallpaperMode == WallpaperMode::Random ? MF_CHECKED : 0),
+                            CMD_WALLPAPER_RANDOM, L"随机播放");
+                        AppendMenuW(playMenu, MF_STRING |
+                            (target->wallpaperMode == WallpaperMode::Fixed ? MF_CHECKED : 0),
+                            CMD_WALLPAPER_FIXED, L"固定播放");
+                        AppendMenuW(wallpaperMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(playMenu), L"播放方式");
+                    }
+                    AppendMenuW(wallpaperMenu, MF_STRING, CMD_WALLPAPER_INTERVAL,
+                        (L"播放间隔(" + std::to_wstring(store_.WallpaperIntervalMinutes()) + L"分钟)...").c_str());
+                    AppendMenuW(wallpaperMenu, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(wallpaperMenu, MF_STRING, CMD_WALLPAPER_PREV, L"上一个");
+                    AppendMenuW(wallpaperMenu, MF_STRING, CMD_WALLPAPER_NEXT, L"下一个");
+                    AppendMenuW(wallpaperMenu, MF_STRING, CMD_WALLPAPER_REFRESH, L"壁纸刷新");
+                    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(wallpaperMenu), L"壁纸");
+                }
+                AppendMenuW(menu, MF_STRING, CMD_WALLPAPER_CANCEL, L"取消壁纸文件夹");
+            } else {
+                AppendMenuW(menu, MF_STRING, CMD_WALLPAPER_SET, L"设为壁纸文件夹");
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
         HMENU viewMenu = CreatePopupMenu();
         if (viewMenu) {
             struct ViewOption {
@@ -2781,18 +3240,23 @@ void DesktopGrid::ShowGridMenu(POINT point) {
                 contextViewUniform_ ? L"排序方式(所有子格)" : L"排序方式(当前格)");
         }
         AppendMenuW(menu, MF_STRING, CMD_REFRESH, L"刷新");
-        if (cell && HasChildren(cell->id)) {
-            AppendMenuW(menu, MF_STRING, CMD_TOGGLE_COLLAPSE,
-                cell->collapsed ? L"展开菜单栏" : L"折叠菜单栏");
+        if (inContent) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, CMD_PROPERTIES, L"属性");
+        } else {
+            if (cell && HasChildren(cell->id)) {
+                AppendMenuW(menu, MF_STRING, CMD_TOGGLE_COLLAPSE,
+                    cell->collapsed ? L"展开菜单栏" : L"折叠菜单栏");
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | (target->locked ? MF_CHECKED : 0), CMD_TOGGLE_LOCK,
+                target->locked ? L"解锁格子" : L"锁定格子");
+            AppendMenuW(menu, MF_STRING | (target->locked ? MF_GRAYED : 0), CMD_RENAME, L"重命名格子");
+            AppendMenuW(menu, MF_STRING | (target->locked ? MF_GRAYED : 0), CMD_DELETE, L"删除格子");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, CMD_HIDE_CELL, L"隐藏");
+            AppendMenuW(menu, MF_STRING, CMD_HIDE_OTHER_CELLS, L"隐藏其他窗口");
         }
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | (target->locked ? MF_CHECKED : 0), CMD_TOGGLE_LOCK,
-            target->locked ? L"解锁格子" : L"锁定格子");
-        AppendMenuW(menu, MF_STRING | (target->locked ? MF_GRAYED : 0), CMD_RENAME, L"重命名格子");
-        AppendMenuW(menu, MF_STRING | (target->locked ? MF_GRAYED : 0), CMD_DELETE, L"删除格子");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, CMD_HIDE_CELL, L"隐藏该窗口");
-        AppendMenuW(menu, MF_STRING, CMD_HIDE_OTHER_CELLS, L"隐藏其他窗口");
     } else {
         AppendMenuW(menu, MF_STRING, CMD_NEW_TOP, L"新建格子");
         AppendMenuW(menu, MF_STRING, CMD_OPEN_ROOT, L"打开格子根目录");
@@ -2857,6 +3321,156 @@ void DesktopGrid::ShowFileMenu(const std::wstring& path, POINT point) {
     ILFree(pidl);
 }
 
+void DesktopGrid::HandleFileKey(WPARAM key) {
+    if (key == FILE_KEY_PASTE) {
+        if (auto* cell = store_.Find(keyViewId_)) PasteToFolder(cell->folder);
+        return;
+    }
+    auto view = views_.find(keyViewId_);
+    if (view == views_.end() || !PathExists(keyPath_)) return;
+    std::wstring path = keyPath_;
+    if (key == FILE_KEY_RENAME) {
+        auto it = std::find(view->second->files.begin(), view->second->files.end(), path);
+        if (it == view->second->files.end()) return;
+        renameFilePath_ = path;
+        renameFile_ = static_cast<size_t>(it - view->second->files.begin());
+        RenameCell(keyViewId_);
+        return;
+    }
+    if (key == FILE_KEY_DELETE || key == FILE_KEY_DELETE_PERMANENT) {
+        bool wasSelected = selectedFile_ < view->second->files.size() && view->second->files[selectedFile_] == path;
+        if (!PathExists(path)) return;
+        DeleteFile(path, key == FILE_KEY_DELETE_PERMANENT);
+        RefreshCell(keyViewId_);
+        if (wasSelected) selectedFile_ = static_cast<size_t>(-1);
+        Redraw();
+        return;
+    }
+    if (key == FILE_KEY_COPY || key == FILE_KEY_CUT) CopyFileToClipboard(path, key == FILE_KEY_CUT);
+    else if (key == FILE_KEY_OPEN) OpenPath(path);
+    else if (key == FILE_KEY_PROPERTIES) ShowProperties(path);
+}
+
+void DesktopGrid::DeleteFile(const std::wstring& path, bool permanent) {
+    if (permanent && MessageBoxW(window_, (L"确定要永久删除“" + FileName(path) + L"”吗？").c_str(),
+        L"格子收纳", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    std::wstring from = path;
+    from.push_back(L'\0');
+    from.push_back(L'\0');
+    SHFILEOPSTRUCTW operation{};
+    operation.hwnd = window_;
+    operation.wFunc = FO_DELETE;
+    operation.pFrom = from.c_str();
+    operation.fFlags = FOF_NOCONFIRMATION | (permanent ? 0 : FOF_ALLOWUNDO);
+    SHFileOperationW(&operation);
+}
+
+void DesktopGrid::CopyFileToClipboard(const std::wstring& path, bool cut) {
+    HGLOBAL files = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + (path.size() + 2) * sizeof(wchar_t));
+    HGLOBAL effect = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
+    if (!files || !effect) {
+        if (files) GlobalFree(files);
+        if (effect) GlobalFree(effect);
+        return;
+    }
+    auto* drop = static_cast<DROPFILES*>(GlobalLock(files));
+    drop->pFiles = sizeof(DROPFILES);
+    drop->fWide = TRUE;
+    wcscpy_s(reinterpret_cast<wchar_t*>(drop + 1), path.size() + 2, path.c_str());
+    GlobalUnlock(files);
+    *static_cast<DWORD*>(GlobalLock(effect)) = cut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+    GlobalUnlock(effect);
+    if (!OpenClipboard(window_)) {
+        GlobalFree(files);
+        GlobalFree(effect);
+        return;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_HDROP, files)) GlobalFree(files);
+    if (!SetClipboardData(RegisterClipboardFormatW(L"Preferred DropEffect"), effect)) GlobalFree(effect);
+    CloseClipboard();
+}
+
+void DesktopGrid::PasteToFolder(const std::wstring& folder) {
+    if (!IsClipboardFormatAvailable(CF_HDROP) || !OpenClipboard(window_)) return;
+    bool cut = false;
+    if (HANDLE effect = GetClipboardData(RegisterClipboardFormatW(L"Preferred DropEffect"))) {
+        if (auto* value = static_cast<DWORD*>(GlobalLock(effect))) {
+            cut = *value == DROPEFFECT_MOVE;
+            GlobalUnlock(effect);
+        }
+    }
+    std::vector<std::wstring> paths;
+    if (HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
+        UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT index = 0; index < count; ++index) {
+            wchar_t buffer[MAX_PATH]{};
+            if (DragQueryFileW(drop, index, buffer, MAX_PATH) > 0) paths.push_back(buffer);
+        }
+    }
+    CloseClipboard();
+    for (const auto& path : paths) {
+        if (!PathExists(path) || (cut && IsSameOrChild(path, folder))) continue;
+        if (PathIsDirectory(path) && IsSameOrChild(folder, path)) continue;
+        std::wstring destination = UniqueDestination(path, folder);
+        std::wstring from = path;
+        from.push_back(L'\0');
+        from.push_back(L'\0');
+        std::wstring to = destination;
+        to.push_back(L'\0');
+        to.push_back(L'\0');
+        SHFILEOPSTRUCTW operation{};
+        operation.hwnd = window_;
+        operation.wFunc = cut ? FO_MOVE : FO_COPY;
+        operation.pFrom = from.c_str();
+        operation.pTo = to.c_str();
+        operation.fFlags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR;
+        int result = SHFileOperationW(&operation);
+        if (result != 0 && !operation.fAnyOperationsAborted) {
+            MessageBoxW(window_, (L"粘贴“" + FileName(path) + L"”失败（代码 " + std::to_wstring(result) + L"）。").c_str(),
+                L"格子收纳", MB_OK | MB_ICONWARNING);
+        }
+    }
+}
+
+void DesktopGrid::ShowProperties(const std::wstring& path) {
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_INVOKEIDLIST;
+    info.lpVerb = L"properties";
+    info.lpFile = path.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    ShellExecuteExW(&info);
+}
+
+void DesktopGrid::CreateNewItem(WPARAM command) {
+    GridCell* cell = store_.Find(contextCellId_);
+    if (!cell) return;
+    bool folder = command == CMD_NEW_FOLDER;
+    std::wstring target = UniqueDestination(cell->folder + (folder ? L"\\新建文件夹" : L"\\新建文本文档.txt"), cell->folder);
+    if (folder) {
+        if (!CreateDirectoryW(target.c_str(), nullptr)) {
+            MessageBoxW(window_, (L"新建失败：" + ErrorText(GetLastError())).c_str(), L"格子收纳", MB_OK | MB_ICONWARNING);
+            return;
+        }
+    } else {
+        HANDLE file = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            MessageBoxW(window_, (L"新建失败：" + ErrorText(GetLastError())).c_str(), L"格子收纳", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        CloseHandle(file);
+    }
+    RefreshCell(contextCellId_);
+    auto view = views_.find(contextCellId_);
+    if (view == views_.end()) return;
+    auto it = std::find(view->second->files.begin(), view->second->files.end(), target);
+    if (it == view->second->files.end()) return;
+    renameFilePath_ = target;
+    renameFile_ = static_cast<size_t>(it - view->second->files.begin());
+    RenameCell(contextCellId_);
+}
+
 void DesktopGrid::ShowTrayMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -2871,6 +3485,10 @@ void DesktopGrid::ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING, CMD_CHANGE_ROOT, L"修改根目录路径...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, CMD_BORDER_COLOR, L"修改边框颜色/格子背景透明度...");
+    AppendMenuW(menu, MF_STRING | (store_.PreviewImagesEnabled() ? MF_CHECKED : 0),
+        CMD_TOGGLE_IMAGE_PREVIEW, L"预览图片缩略图");
+    AppendMenuW(menu, MF_STRING | (store_.AllowMultipleWallpaperCells() ? MF_CHECKED : 0),
+        CMD_ALLOW_MULTI_WALLPAPERS, L"允许多个格子同时设为壁纸");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     bool startupEnabled = IsStartupEnabled();
     int delaySeconds = store_.StartupDelaySeconds();
@@ -3079,6 +3697,339 @@ void DesktopGrid::OpenConfigFile() {
     }
 }
 
+void DesktopGrid::ChooseWallpaperInterval() {
+    WNDCLASSEXW dialogClass{};
+    dialogClass.cbSize = sizeof(dialogClass);
+    dialogClass.lpfnWndProc = &WallpaperIntervalDialogProc;
+    dialogClass.hInstance = instance_;
+    dialogClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    dialogClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    dialogClass.lpszClassName = L"DeskIconToolWallpaperIntervalDialog";
+    if (!GetClassInfoExW(instance_, dialogClass.lpszClassName, &dialogClass)) RegisterClassExW(&dialogClass);
+
+    WallpaperIntervalDialogContext context;
+    context.minutes = store_.WallpaperIntervalMinutes();
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
+    RECT windowRect{ 0, 0, 360, 184 };
+    AdjustWindowRectEx(&windowRect, style, FALSE, exStyle);
+    int width = windowRect.right - windowRect.left;
+    int height = windowRect.bottom - windowRect.top;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitorInfo{ sizeof(monitorInfo) };
+    RECT work{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (monitor && GetMonitorInfoW(monitor, &monitorInfo)) work = monitorInfo.rcWork;
+    int x = work.left + (work.right - work.left - width) / 2;
+    int y = work.top + (work.bottom - work.top - height) / 2;
+    HWND dialog = CreateWindowExW(exStyle, dialogClass.lpszClassName, L"壁纸播放间隔",
+        style, x, y, width, height, window_, nullptr, instance_, &context);
+    if (!dialog) return;
+
+    RECT client{};
+    GetClientRect(dialog, &client);
+    int clientWidth = client.right;
+    int clientHeight = client.bottom;
+
+    CreateWindowExW(0, L"STATIC", L"壁纸播放间隔时间（分钟，1-1440）：", WS_CHILD | WS_VISIBLE,
+        20, 22, clientWidth - 40, 20, dialog, nullptr, instance_, nullptr);
+    std::wstring minutesText = std::to_wstring(context.minutes);
+    HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", minutesText.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+        20, 50, 110, 26, dialog,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_WALLPAPER_INTERVAL_EDIT)), instance_, nullptr);
+    CreateWindowExW(0, L"STATIC", L"默认 30 分钟；修改后重新计时。", WS_CHILD | WS_VISIBLE,
+        20, 88, clientWidth - 40, 20, dialog, nullptr, instance_, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        clientWidth - 184, clientHeight - 46, 78, 28, dialog,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), instance_, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        clientWidth - 100, clientHeight - 46, 78, 28, dialog,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), instance_, nullptr);
+
+    HFONT font = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    if (font) EnumChildWindows(dialog, &ApplyDialogFont, reinterpret_cast<LPARAM>(font));
+
+    EnableWindow(window_, FALSE);
+    ShowWindow(dialog, SW_SHOW);
+    UpdateWindow(dialog);
+    SetForegroundWindow(dialog);
+    SetFocus(edit);
+    SendMessageW(edit, EM_SETSEL, 0, -1);
+
+    MSG message{};
+    while (IsWindow(dialog) && GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(dialog, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    if (IsWindow(dialog)) DestroyWindow(dialog);
+    if (font) DeleteObject(font);
+    EnableWindow(window_, TRUE);
+    SetForegroundWindow(window_);
+    if (!context.confirmed) return;
+    store_.SetWallpaperIntervalMinutes(context.minutes);
+    std::wstring error;
+    if (!store_.SaveConfig(error)) {
+        MessageBoxW(window_, (L"保存配置失败：" + error).c_str(), L"格子收纳", MB_OK | MB_ICONWARNING);
+    }
+    RestartWallpaperTimer();
+}
+
+bool DesktopGrid::IsWallpaperAffected(const std::wstring& id) const {
+    for (const auto& cell : store_.Cells()) {
+        if (cell.wallpaper && IsSelfOrDescendant(id, cell.id)) return true;
+    }
+    return false;
+}
+
+void DesktopGrid::CollectWallpaperImages(const std::wstring& id, std::vector<std::wstring>& images) const {
+    const GridCell* cell = store_.Find(id);
+    if (!cell) return;
+    std::vector<std::wstring> ids{ cell->id };
+    CollectDescendants(cell->id, ids);
+    std::set<std::wstring> visitedDirs;
+    std::set<std::wstring> seenFiles;
+    for (const auto& item : ids) {
+        const GridCell* source = store_.Find(item);
+        if (source) CollectDirectoryImages(source->folder, visitedDirs, seenFiles, images);
+    }
+    std::stable_sort(images.begin(), images.end(), [](const std::wstring& left, const std::wstring& right) {
+        int compare = CompareStringOrdinal(LowerCopy(FileName(left)).c_str(), -1,
+            LowerCopy(FileName(right)).c_str(), -1, TRUE);
+        if (compare == CSTR_LESS_THAN) return true;
+        if (compare == CSTR_GREATER_THAN) return false;
+        return LowerCopy(left) < LowerCopy(right);
+    });
+}
+
+bool DesktopGrid::BuildWallpaperPlaylist(std::vector<std::wstring>& playlist, bool& allFixed, bool& hasRandom) const {
+    playlist.clear();
+    allFixed = false;
+    hasRandom = false;
+    struct Source {
+        std::vector<std::wstring> images;
+        WallpaperMode mode = WallpaperMode::Sequential;
+    };
+    std::vector<Source> sources;
+    for (const auto& cell : store_.Cells()) {
+        if (!cell.wallpaper) continue;
+        Source source;
+        source.mode = cell.wallpaperMode;
+        CollectWallpaperImages(cell.id, source.images);
+        if (source.images.empty()) continue;
+        sources.push_back(std::move(source));
+    }
+    if (sources.empty()) return false;
+    bool fixedOnly = true;
+    for (const auto& source : sources) {
+        if (source.mode != WallpaperMode::Fixed) {
+            fixedOnly = false;
+            break;
+        }
+    }
+    if (fixedOnly) {
+        allFixed = true;
+        playlist.push_back(sources.front().images.front());
+        return true;
+    }
+    for (auto& source : sources) {
+        if (source.mode == WallpaperMode::Random) {
+            hasRandom = true;
+            std::shuffle(source.images.begin(), source.images.end(), WallpaperRandom());
+            playlist.insert(playlist.end(), source.images.begin(), source.images.end());
+        } else if (source.mode == WallpaperMode::Fixed) {
+            playlist.push_back(source.images.front());
+        } else {
+            playlist.insert(playlist.end(), source.images.begin(), source.images.end());
+        }
+    }
+    std::set<std::wstring> seen;
+    std::vector<std::wstring> unique;
+    for (auto& path : playlist) {
+        if (seen.insert(LowerCopy(path)).second) unique.push_back(std::move(path));
+    }
+    playlist = std::move(unique);
+    return !playlist.empty();
+}
+
+bool DesktopGrid::ApplyWallpaperImage(const std::wstring& path) {
+    if (path.empty() || !PathExists(path)) return false;
+    currentWallpaperPath_ = path;
+    return SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<LPWSTR>(path.c_str()),
+        SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != FALSE;
+}
+
+void DesktopGrid::RestartWallpaperTimer() {
+    if (!window_) return;
+    KillTimer(window_, TIMER_WALLPAPER);
+    if (wallpaperPlaylist_.size() <= 1 || wallpaperAllFixed_) return;
+    int minutes = store_.WallpaperIntervalMinutes();
+    if (minutes < 1) return;
+    SetTimer(window_, TIMER_WALLPAPER, static_cast<UINT>(minutes) * 60000u, nullptr);
+}
+
+void DesktopGrid::RebuildWallpaper(bool preserveCurrent, bool reapply) {
+    std::vector<std::wstring> playlist;
+    bool allFixed = false;
+    bool hasRandom = false;
+    BuildWallpaperPlaylist(playlist, allFixed, hasRandom);
+    if (playlist.empty()) {
+        wallpaperPlaylist_.clear();
+        wallpaperAllFixed_ = false;
+        wallpaperHasRandom_ = false;
+        wallpaperIndex_ = 0;
+        if (window_) KillTimer(window_, TIMER_WALLPAPER);
+        return;
+    }
+    size_t index = 0;
+    bool keepCurrent = false;
+    if (preserveCurrent && !currentWallpaperPath_.empty()) {
+        auto it = std::find(playlist.begin(), playlist.end(), currentWallpaperPath_);
+        if (it != playlist.end()) {
+            index = static_cast<size_t>(it - playlist.begin());
+            keepCurrent = true;
+        }
+    }
+    wallpaperPlaylist_ = std::move(playlist);
+    wallpaperAllFixed_ = allFixed;
+    wallpaperHasRandom_ = hasRandom;
+    wallpaperIndex_ = index;
+    if (!keepCurrent || reapply) ApplyWallpaperImage(wallpaperPlaylist_[wallpaperIndex_]);
+    RestartWallpaperTimer();
+}
+
+void DesktopGrid::OnWallpaperTimer() {
+    if (wallpaperPlaylist_.size() <= 1 || wallpaperAllFixed_) {
+        if (window_) KillTimer(window_, TIMER_WALLPAPER);
+        return;
+    }
+    size_t next = wallpaperIndex_ + 1;
+    if (next >= wallpaperPlaylist_.size()) {
+        if (wallpaperHasRandom_) {
+            std::vector<std::wstring> playlist;
+            bool allFixed = false;
+            bool hasRandom = false;
+            BuildWallpaperPlaylist(playlist, allFixed, hasRandom);
+            if (playlist.empty()) {
+                if (window_) KillTimer(window_, TIMER_WALLPAPER);
+                return;
+            }
+            if (playlist.size() > 1 && playlist[0] == currentWallpaperPath_) std::swap(playlist[0], playlist[1]);
+            wallpaperPlaylist_ = std::move(playlist);
+            wallpaperAllFixed_ = allFixed;
+            wallpaperHasRandom_ = hasRandom;
+            wallpaperIndex_ = 0;
+            ApplyWallpaperImage(wallpaperPlaylist_[0]);
+            RestartWallpaperTimer();
+            return;
+        }
+        next = 0;
+    }
+    wallpaperIndex_ = next;
+    ApplyWallpaperImage(wallpaperPlaylist_[wallpaperIndex_]);
+}
+
+void DesktopGrid::EnforceWallpaperLimit() {
+    bool allowMultiple = store_.AllowMultipleWallpaperCells();
+    if (allowMultiple) {
+        bool changed = false;
+        for (auto& cell : store_.Cells()) {
+            if (!cell.wallpaper) continue;
+            const GridCell* parent = cell.parentId.empty() ? nullptr : store_.Find(cell.parentId);
+            std::set<std::wstring> seen;
+            while (parent && seen.insert(parent->id).second) {
+                if (parent->wallpaper) {
+                    cell.wallpaper = false;
+                    changed = true;
+                    break;
+                }
+                parent = parent->parentId.empty() ? nullptr : store_.Find(parent->parentId);
+            }
+        }
+        if (changed) store_.Save();
+        return;
+    }
+    std::vector<GridCell*> enabled;
+    for (auto& cell : store_.Cells()) {
+        if (cell.wallpaper) enabled.push_back(&cell);
+    }
+    if (enabled.size() <= 1) {
+        lastWallpaperCellId_ = enabled.empty() ? std::wstring{} : enabled.front()->id;
+        return;
+    }
+    GridCell* keep = nullptr;
+    for (GridCell* cell : enabled) {
+        if (cell->id == lastWallpaperCellId_) {
+            keep = cell;
+            break;
+        }
+    }
+    if (!keep) keep = enabled.front();
+    for (GridCell* cell : enabled) {
+        if (cell != keep) cell->wallpaper = false;
+    }
+    lastWallpaperCellId_ = keep->id;
+    store_.Save();
+}
+
+void DesktopGrid::SetWallpaperFolder(const std::wstring& id) {
+    GridCell* cell = store_.Find(id);
+    if (!cell) return;
+    std::vector<std::wstring> images;
+    CollectWallpaperImages(id, images);
+    if (images.empty()) {
+        MessageBoxW(window_,
+            L"该格子及其子文件夹中没有可用的图片文件。\n支持 jpg、jpeg、png、bmp、gif、tif、tiff、webp。",
+            L"格子收纳", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    bool allowMultiple = store_.AllowMultipleWallpaperCells();
+    for (auto& item : store_.Cells()) {
+        if (item.id == id) continue;
+        if (!allowMultiple || IsSelfOrDescendant(id, item.id) || IsSelfOrDescendant(item.id, id)) {
+            item.wallpaper = false;
+        }
+    }
+    cell->wallpaper = true;
+    lastWallpaperCellId_ = id;
+    store_.Save();
+    RebuildWallpaper();
+}
+
+void DesktopGrid::SetWallpaperMode(const std::wstring& id, WallpaperMode mode) {
+    GridCell* cell = store_.Find(id);
+    if (!cell || !cell->wallpaper || cell->wallpaperMode == mode) return;
+    cell->wallpaperMode = mode;
+    lastWallpaperCellId_ = id;
+    store_.Save();
+    RebuildWallpaper();
+}
+
+void DesktopGrid::CancelWallpaperFolder(const std::wstring& id) {
+    GridCell* cell = store_.Find(id);
+    if (!cell || !cell->wallpaper) return;
+    cell->wallpaper = false;
+    if (lastWallpaperCellId_ == id) lastWallpaperCellId_.clear();
+    store_.Save();
+    RebuildWallpaper(true, false);
+}
+
+void DesktopGrid::ToggleAllowMultipleWallpaperCells() {
+    bool allowMultiple = !store_.AllowMultipleWallpaperCells();
+    store_.SetAllowMultipleWallpaperCells(allowMultiple);
+    std::wstring error;
+    if (!store_.SaveConfig(error)) {
+        MessageBoxW(window_, (L"保存配置失败：" + error).c_str(), L"格子收纳", MB_OK | MB_ICONWARNING);
+    }
+    if (!allowMultiple) EnforceWallpaperLimit();
+    RebuildWallpaper();
+}
+
 void DesktopGrid::OnCommand(WPARAM command) {
     switch (command) {
     case CMD_NEW_TOP: NewCell(L""); break;
@@ -3117,6 +4068,10 @@ void DesktopGrid::OnCommand(WPARAM command) {
         break;
     }
     case CMD_SHOW_HIDE: ToggleVisibility(); break;
+    case CMD_PASTE: if (auto* cell = store_.Find(contextCellId_)) PasteToFolder(cell->folder); break;
+    case CMD_PROPERTIES: if (auto* cell = store_.Find(contextCellId_)) ShowProperties(cell->folder); break;
+    case CMD_NEW_FOLDER:
+    case CMD_NEW_TEXT: CreateNewItem(command); break;
     case CMD_HIDE_CELL:
     case CMD_HIDE_OTHER_CELLS: {
         GridCell* cell = store_.Find(contextCellId_);
@@ -3184,10 +4139,38 @@ void DesktopGrid::OnCommand(WPARAM command) {
         break;
     }
     case CMD_REFRESH:
-        if (!contextViewCellId_.empty()) RefreshCell(contextViewCellId_);
-        else RefreshAllCells();
+        if (!contextViewCellId_.empty()) {
+            bool wallpaperAffected = IsWallpaperAffected(contextViewCellId_);
+            RefreshCell(contextViewCellId_);
+            if (wallpaperAffected) RebuildWallpaper(true);
+        } else {
+            RefreshAllCells();
+            RebuildWallpaper(true);
+        }
         Redraw();
         break;
+    case CMD_WALLPAPER_SET: SetWallpaperFolder(contextCellId_); break;
+    case CMD_WALLPAPER_SEQ: SetWallpaperMode(contextCellId_, WallpaperMode::Sequential); break;
+    case CMD_WALLPAPER_RANDOM: SetWallpaperMode(contextCellId_, WallpaperMode::Random); break;
+    case CMD_WALLPAPER_FIXED: SetWallpaperMode(contextCellId_, WallpaperMode::Fixed); break;
+    case CMD_WALLPAPER_INTERVAL: ChooseWallpaperInterval(); break;
+    case CMD_WALLPAPER_PREV:
+    case CMD_WALLPAPER_NEXT: {
+        if (wallpaperPlaylist_.empty() || wallpaperPlaylist_.size() <= 1 || wallpaperAllFixed_) break;
+        size_t count = wallpaperPlaylist_.size();
+        if (command == CMD_WALLPAPER_PREV) {
+            wallpaperIndex_ = (wallpaperIndex_ + count - 1) % count;
+        } else {
+            wallpaperIndex_ = (wallpaperIndex_ + 1) % count;
+        }
+        ApplyWallpaperImage(wallpaperPlaylist_[wallpaperIndex_]);
+        RestartWallpaperTimer();
+        break;
+    }
+    case CMD_WALLPAPER_REFRESH: RebuildWallpaper(true, true); break;
+    case CMD_WALLPAPER_CANCEL: CancelWallpaperFolder(contextCellId_); break;
+    case CMD_ALLOW_MULTI_WALLPAPERS: ToggleAllowMultipleWallpaperCells(); break;
+    case CMD_TOGGLE_IMAGE_PREVIEW: ToggleImagePreview(); break;
     case CMD_STARTUP: {
         bool enabled = !IsStartupEnabled();
         if (!SetStartupEnabled(enabled)) MessageBoxW(window_, L"更新开机自启设置失败。", L"格子收纳", MB_OK | MB_ICONWARNING);
@@ -3277,6 +4260,7 @@ void DesktopGrid::ChangeRootFolder() {
         RefreshCell(cell.id);
     }
     AcquireRootLock();
+    RebuildWallpaper();
     Redraw();
 }
 
@@ -3375,6 +4359,7 @@ void DesktopGrid::OnRootFolderRenamed(const std::wstring& newName) {
         RefreshCell(cell.id);
     }
     AcquireRootLock();
+    RebuildWallpaper();
     Redraw();
 }
 
@@ -3555,47 +4540,66 @@ LRESULT CALLBACK DesktopGrid::MouseHookProc(int code, WPARAM wParam, LPARAM lPar
 }
 
 LRESULT CALLBACK DesktopGrid::KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam) {
-    if (code == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) &&
-        hookApp_ && hookApp_->started_ && hookApp_->window_ && hookApp_->showAll_ &&
-        !hookApp_->drawingCell_ && !hookApp_->renameEdit_ && !g_helpDialogOpen) {
-        const KBDLLHOOKSTRUCT* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-        if (info->vkCode == VK_F2) {
-            POINT point{};
-            GetCursorPos(&point);
-            HWND under = WindowFromPoint(point);
-            bool onGrid = under == hookApp_->window_ ||
-                (under && GetAncestor(under, GA_ROOT) == hookApp_->window_) ||
-                (under && GetParent(under) == hookApp_->window_);
-            if (onGrid) {
-                DesktopGrid::HitResult hit = hookApp_->HitTest(point);
-                if (hit.cell && !hit.cell->locked) {
-                    hookApp_->pendingRenameCellId_ = hit.cell->id;
-                    PostMessageW(hookApp_->window_, WM_F2_RENAME, 0, 0);
-                    return 1;
-                }
-            }
-        } else if (info->vkCode == 'H') {
-            bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
-            if (ctrlDown && !shiftDown && !altDown && !hookApp_->selectedCellId_.empty()) {
-                POINT point{};
-                GetCursorPos(&point);
-                HWND under = WindowFromPoint(point);
-                bool onGrid = under == hookApp_->window_ ||
-                    (under && GetAncestor(under, GA_ROOT) == hookApp_->window_) ||
-                    (under && GetParent(under) == hookApp_->window_);
-                if (onGrid) {
-                    DesktopGrid::HitResult hit = hookApp_->HitTest(point);
-                    if (hit.cell && hit.cell->id == hookApp_->selectedCellId_) {
-                        PostMessageW(hookApp_->window_, WM_TOGGLE_HIDE, 0, 0);
-                        return 1;
-                    }
-                }
-            }
-        }
+    if (code != HC_ACTION || (wParam != WM_KEYDOWN && wParam != WM_SYSKEYDOWN) ||
+        !hookApp_ || !hookApp_->started_ || !hookApp_->window_ || !hookApp_->showAll_ ||
+        hookApp_->drawingCell_ || hookApp_->renameEdit_ || g_helpDialogOpen) {
+        return CallNextHookEx(nullptr, code, wParam, lParam);
     }
-    return CallNextHookEx(nullptr, code, wParam, lParam);
+    const KBDLLHOOKSTRUCT* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+    bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    UINT key = 0;
+    if (info->vkCode == VK_F2 && !ctrlDown && !shiftDown && !altDown) key = FILE_KEY_RENAME;
+    else if (info->vkCode == VK_DELETE && !ctrlDown && !altDown) key = shiftDown ? FILE_KEY_DELETE_PERMANENT : FILE_KEY_DELETE;
+    else if (info->vkCode == VK_RETURN && !ctrlDown && !shiftDown) key = altDown ? FILE_KEY_PROPERTIES : FILE_KEY_OPEN;
+    else if (ctrlDown && !shiftDown && !altDown) {
+        if (info->vkCode == 'C') key = FILE_KEY_COPY;
+        else if (info->vkCode == 'X') key = FILE_KEY_CUT;
+        else if (info->vkCode == 'V') key = FILE_KEY_PASTE;
+        else if (info->vkCode == 'H') key = FILE_KEY_HIDE;
+    }
+    if (!key) return CallNextHookEx(nullptr, code, wParam, lParam);
+
+    POINT point{};
+    GetCursorPos(&point);
+    HWND under = WindowFromPoint(point);
+    bool onGrid = under == hookApp_->window_ ||
+        (under && GetAncestor(under, GA_ROOT) == hookApp_->window_) ||
+        (under && GetParent(under) == hookApp_->window_);
+    if (!onGrid) return CallNextHookEx(nullptr, code, wParam, lParam);
+    DesktopGrid::HitResult hit = hookApp_->HitTest(point);
+    if (!hit.cell) return CallNextHookEx(nullptr, code, wParam, lParam);
+
+    if (hit.area == HitArea::Title) {
+        if (key == FILE_KEY_RENAME && !hit.cell->locked) {
+            hookApp_->pendingRenameCellId_ = hit.cell->id;
+            PostMessageW(hookApp_->window_, WM_F2_RENAME, 0, 0);
+            return 1;
+        }
+        if (key == FILE_KEY_HIDE && hit.cell->id == hookApp_->selectedCellId_) {
+            PostMessageW(hookApp_->window_, WM_TOGGLE_HIDE, 0, 0);
+            return 1;
+        }
+        return CallNextHookEx(nullptr, code, wParam, lParam);
+    }
+    if (key == FILE_KEY_HIDE) return CallNextHookEx(nullptr, code, wParam, lParam);
+
+    bool onFile = hit.area == HitArea::File && hit.target;
+    if (!onFile) {
+        RECT contentArea = hookApp_->ClientRect(*hit.cell);
+        if (key != FILE_KEY_PASTE || !hit.target || !PtInRect(&contentArea, point)) return CallNextHookEx(nullptr, code, wParam, lParam);
+    }
+    hookApp_->keyViewId_ = hit.target->id;
+    hookApp_->keyFile_ = hit.file;
+    hookApp_->keyPath_.clear();
+    if (onFile) {
+        auto view = hookApp_->views_.find(hit.target->id);
+        if (view == hookApp_->views_.end() || hit.file >= view->second->files.size()) return CallNextHookEx(nullptr, code, wParam, lParam);
+        hookApp_->keyPath_ = view->second->files[hit.file];
+    }
+    PostMessageW(hookApp_->window_, WM_FILE_KEY, key, 0);
+    return 1;
 }
 
 LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -3631,6 +4635,9 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
     case WM_CANCEL_DRAW:
         app->CancelDrawCell();
         return 0;
+    case WM_THUMBNAIL_READY:
+        app->ApplyThumbnailResults();
+        return 0;
     case WM_FINISH_RENAME:
         app->FinishInlineRename(wParam != 0);
         return 0;
@@ -3645,6 +4652,9 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
     }
     case WM_TOGGLE_HIDE:
         if (app->showAll_) app->ToggleVisibility();
+        return 0;
+    case WM_FILE_KEY:
+        app->HandleFileKey(wParam);
         return 0;
     case WM_CTLCOLOREDIT:
         if (app->renameEdit_ && reinterpret_cast<HWND>(lParam) == app->renameEdit_) {
@@ -3685,7 +4695,12 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
             KillTimer(window, TIMER_REFRESH);
             auto dirty = app->dirtyCells_;
             app->dirtyCells_.clear();
-            for (const auto& id : dirty) app->RefreshCell(id);
+            bool wallpaperAffected = false;
+            for (const auto& id : dirty) {
+                app->RefreshCell(id);
+                if (app->IsWallpaperAffected(id)) wallpaperAffected = true;
+            }
+            if (wallpaperAffected) app->RebuildWallpaper(true);
             app->Redraw();
             return 0;
         }
@@ -3693,6 +4708,16 @@ LRESULT CALLBACK DesktopGrid::WindowProc(HWND window, UINT message, WPARAM wPara
             KillTimer(window, TIMER_ROOT_RENAME);
             app->StopRootWatcher();
             app->AcquireRootLock();
+            return 0;
+        }
+        if (wParam == TIMER_WALLPAPER) {
+            app->OnWallpaperTimer();
+            return 0;
+        }
+        if (wParam == TIMER_THUMBNAIL) {
+            KillTimer(window, TIMER_THUMBNAIL);
+            app->thumbnailRedrawPending_ = false;
+            app->Redraw();
             return 0;
         }
         break;

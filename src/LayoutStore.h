@@ -20,6 +20,12 @@ enum class CellSortMode {
     Size = 3
 };
 
+enum class WallpaperMode {
+    Sequential = 0,
+    Random = 1,
+    Fixed = 2
+};
+
 struct GridCell {
     std::wstring id;
     std::wstring name;
@@ -32,6 +38,8 @@ struct GridCell {
     CellViewMode viewMode = CellViewMode::SmallIcon;
     CellSortMode sortMode = CellSortMode::Name;
     bool sortAscending = true;
+    bool wallpaper = false;
+    WallpaperMode wallpaperMode = WallpaperMode::Sequential;
     int sidebarWidth = 0;
 };
 
@@ -56,6 +64,18 @@ public:
     bool SaveConfig(std::wstring& error) const;
     bool StartupEnabled() const { return startupEnabled_; }
     void SetStartupEnabled(bool value) { startupEnabled_ = value; }
+    static constexpr int DefaultWallpaperIntervalMinutes = 30;
+    static constexpr int MaxWallpaperIntervalMinutes = 1440;
+    int WallpaperIntervalMinutes() const { return wallpaperIntervalMinutes_; }
+    void SetWallpaperIntervalMinutes(int value) {
+        if (value < 1) value = 1;
+        if (value > MaxWallpaperIntervalMinutes) value = MaxWallpaperIntervalMinutes;
+        wallpaperIntervalMinutes_ = value;
+    }
+    bool AllowMultipleWallpaperCells() const { return allowMultipleWallpaperCells_; }
+    void SetAllowMultipleWallpaperCells(bool value) { allowMultipleWallpaperCells_ = value; }
+    bool PreviewImagesEnabled() const { return previewImages_; }
+    void SetPreviewImagesEnabled(bool value) { previewImages_ = value; }
     COLORREF BorderStart() const { return borderStart_; }
     COLORREF BorderEnd() const { return borderEnd_; }
     int BackgroundTransparency() const { return backgroundTransparency_; }
@@ -101,6 +121,9 @@ private:
     int backgroundTransparency_ = 90;
     int startupDelaySeconds_ = DefaultStartupDelaySeconds;
     bool startupEnabled_ = false;
+    int wallpaperIntervalMinutes_ = DefaultWallpaperIntervalMinutes;
+    bool allowMultipleWallpaperCells_ = false;
+    bool previewImages_ = false;
     unsigned configAppearanceMask_ = 0;
     std::vector<GridCell> cells_;
 

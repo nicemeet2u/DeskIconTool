@@ -7,14 +7,30 @@
 #include <gdiplus.h>
 #include <oleidl.h>
 
+#include <condition_variable>
+#include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct IContextMenu2;
 struct IContextMenu3;
+
+enum FileKey {
+    FILE_KEY_RENAME = 1,
+    FILE_KEY_HIDE,
+    FILE_KEY_DELETE,
+    FILE_KEY_DELETE_PERMANENT,
+    FILE_KEY_COPY,
+    FILE_KEY_CUT,
+    FILE_KEY_PASTE,
+    FILE_KEY_OPEN,
+    FILE_KEY_PROPERTIES
+};
 
 class DesktopGrid {
 public:
@@ -35,7 +51,22 @@ private:
         std::vector<char> iconLoaded;
         std::vector<std::wstring> sizes;
         std::vector<std::wstring> dates;
+        std::vector<ULONGLONG> versions;
         std::vector<int> listWidths;
+    };
+
+    struct ThumbnailRequest {
+        std::wstring key;
+        std::wstring path;
+        int size = 0;
+    };
+
+    struct ThumbnailResult {
+        std::wstring key;
+        int size = 0;
+        int width = 0;
+        int height = 0;
+        std::vector<BYTE> pixels;
     };
 
     struct DrawObjects {
@@ -117,6 +148,15 @@ private:
     std::shared_ptr<Gdiplus::Bitmap> GetIcon(const std::wstring& path, int size);
     void ReleaseIcons(const std::set<std::wstring>& keepViews);
 
+    void StartThumbnailWorker();
+    void StopThumbnailWorker();
+    void ThumbnailWorkerLoop();
+    bool RequestThumbnail(const std::wstring& path, ULONGLONG version, int size);
+    std::shared_ptr<Gdiplus::Bitmap> FindThumbnail(const std::wstring& path, ULONGLONG version, int size) const;
+    void StoreThumbnail(const std::wstring& key, std::shared_ptr<Gdiplus::Bitmap> bitmap);
+    void ApplyThumbnailResults();
+    void ToggleImagePreview();
+
     bool IsVisible(const GridCell& cell) const;
     int Depth(const GridCell& cell) const;
     bool HasChildren(const std::wstring& id) const;
@@ -172,6 +212,12 @@ private:
 
     void ShowGridMenu(POINT point);
     void ShowFileMenu(const std::wstring& path, POINT point);
+    void HandleFileKey(WPARAM key);
+    void DeleteFile(const std::wstring& path, bool permanent);
+    void CopyFileToClipboard(const std::wstring& path, bool cut);
+    void PasteToFolder(const std::wstring& folder);
+    void ShowProperties(const std::wstring& path);
+    void CreateNewItem(WPARAM command);
     void ShowTrayMenu();
     void OnCommand(WPARAM command);
     void OpenPath(const std::wstring& path);
@@ -205,6 +251,20 @@ private:
     void ChooseStartupDelay();
     void OpenConfigFile();
 
+    void SetWallpaperFolder(const std::wstring& id);
+    void SetWallpaperMode(const std::wstring& id, WallpaperMode mode);
+    void CancelWallpaperFolder(const std::wstring& id);
+    void ChooseWallpaperInterval();
+    void ToggleAllowMultipleWallpaperCells();
+    void EnforceWallpaperLimit();
+    void RebuildWallpaper(bool preserveCurrent = false, bool reapply = false);
+    void RestartWallpaperTimer();
+    void OnWallpaperTimer();
+    bool ApplyWallpaperImage(const std::wstring& path);
+    void CollectWallpaperImages(const std::wstring& id, std::vector<std::wstring>& images) const;
+    bool BuildWallpaperPlaylist(std::vector<std::wstring>& playlist, bool& allFixed, bool& hasRandom) const;
+    bool IsWallpaperAffected(const std::wstring& id) const;
+
     LayoutStore store_;
     HWND window_ = nullptr;
     HWND desktopHost_ = nullptr;
@@ -223,6 +283,19 @@ private:
 
     std::map<std::wstring, std::unique_ptr<CellView>> views_;
     std::map<std::wstring, std::weak_ptr<Gdiplus::Bitmap>> iconCache_;
+    static constexpr size_t MaxThumbnailCacheEntries = 64;
+    static constexpr size_t MaxPendingThumbnails = 128;
+    std::map<std::wstring, std::shared_ptr<Gdiplus::Bitmap>> thumbnailCache_;
+    std::deque<std::wstring> thumbnailCacheOrder_;
+    std::set<std::wstring> thumbnailPending_;
+    std::set<std::wstring> thumbnailFailed_;
+    std::thread thumbnailWorker_;
+    std::mutex thumbnailMutex_;
+    std::condition_variable thumbnailCv_;
+    std::deque<ThumbnailRequest> thumbnailRequests_;
+    std::vector<ThumbnailResult> thumbnailResults_;
+    bool thumbnailStop_ = false;
+    bool thumbnailRedrawPending_ = false;
     std::unique_ptr<DrawObjects> drawObjects_;
     std::map<std::wstring, std::wstring> activeViews_;
     std::map<std::wstring, std::unique_ptr<DirectoryWatcher>> watchers_;
@@ -231,6 +304,12 @@ private:
     WPARAM nextWatcherId_ = 1;
     std::set<std::wstring> dirtyCells_;
     std::set<std::wstring> hiddenCells_;
+    std::vector<std::wstring> wallpaperPlaylist_;
+    size_t wallpaperIndex_ = 0;
+    bool wallpaperAllFixed_ = false;
+    bool wallpaperHasRandom_ = false;
+    std::wstring currentWallpaperPath_;
+    std::wstring lastWallpaperCellId_;
 
     std::wstring selectedCellId_;
     size_t selectedFile_ = static_cast<size_t>(-1);
@@ -254,6 +333,11 @@ private:
     HFONT renameEditFont_ = nullptr;
     HBRUSH renameEditBrush_ = nullptr;
     std::wstring renameCellId_;
+    std::wstring renameFilePath_;
+    size_t renameFile_ = static_cast<size_t>(-1);
+    std::wstring keyViewId_;
+    std::wstring keyPath_;
+    size_t keyFile_ = static_cast<size_t>(-1);
     IContextMenu2* shellMenu2_ = nullptr;
     IContextMenu3* shellMenu3_ = nullptr;
 

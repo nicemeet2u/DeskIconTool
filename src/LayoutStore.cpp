@@ -83,6 +83,21 @@ CellSortMode ParseSortMode(const std::wstring& text) {
     return CellSortMode::Name;
 }
 
+const wchar_t* WallpaperModeKey(WallpaperMode mode) {
+    switch (mode) {
+    case WallpaperMode::Random: return L"random";
+    case WallpaperMode::Fixed: return L"fixed";
+    case WallpaperMode::Sequential:
+    default: return L"sequential";
+    }
+}
+
+WallpaperMode ParseWallpaperMode(const std::wstring& text) {
+    if (text == L"random") return WallpaperMode::Random;
+    if (text == L"fixed") return WallpaperMode::Fixed;
+    return WallpaperMode::Sequential;
+}
+
 class Json {
 public:
     enum class Type { Null, Bool, Number, String, Array, Object };
@@ -511,6 +526,9 @@ struct AppConfig {
     COLORREF borderEnd = RGB(246, 162, 198);
     int backgroundTransparency = 90;
     bool startupEnabled = false;
+    int wallpaperIntervalMinutes = LayoutStore::DefaultWallpaperIntervalMinutes;
+    bool allowMultipleWallpaperCells = false;
+    bool previewImages = false;
     unsigned appearanceMask = 0;
 };
 
@@ -534,6 +552,14 @@ AppConfig ReadConfig(const std::wstring& configPath) {
         config.startupDelaySeconds = delay;
         const Json* value = root.Get(L"startupEnabled");
         if (value && value->type == Json::Type::Bool) config.startupEnabled = value->boolean;
+        int wallpaperInterval = root.GetInt(L"wallpaperIntervalMinutes", LayoutStore::DefaultWallpaperIntervalMinutes);
+        if (wallpaperInterval < 1) wallpaperInterval = 1;
+        if (wallpaperInterval > LayoutStore::MaxWallpaperIntervalMinutes) wallpaperInterval = LayoutStore::MaxWallpaperIntervalMinutes;
+        config.wallpaperIntervalMinutes = wallpaperInterval;
+        value = root.Get(L"allowMultipleWallpaperCells");
+        if (value && value->type == Json::Type::Bool) config.allowMultipleWallpaperCells = value->boolean;
+        value = root.Get(L"previewImages");
+        if (value && value->type == Json::Type::Bool) config.previewImages = value->boolean;
         value = root.Get(L"borderStart");
         if (value && value->type == Json::Type::String) {
             config.borderStart = ParseColor(value->string, config.borderStart);
@@ -579,6 +605,9 @@ bool WriteConfig(const std::wstring& configPath, const AppConfig& config, std::w
     json.object[L"borderStart"] = Json::String(ColorText(config.borderStart));
     json.object[L"borderEnd"] = Json::String(ColorText(config.borderEnd));
     json.object[L"backgroundTransparency"] = Json::Number(static_cast<double>(config.backgroundTransparency));
+    json.object[L"wallpaperIntervalMinutes"] = Json::Number(static_cast<double>(config.wallpaperIntervalMinutes));
+    json.object[L"allowMultipleWallpaperCells"] = Json::Bool(config.allowMultipleWallpaperCells);
+    json.object[L"previewImages"] = Json::Bool(config.previewImages);
     std::wstring temp = configPath + L".tmp";
     std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
     if (!stream) {
@@ -669,6 +698,9 @@ LayoutStore::LayoutStore() {
     root_ = config.rootPath.empty() ? DefaultCellRoot() : config.rootPath;
     startupDelaySeconds_ = config.startupDelaySeconds;
     startupEnabled_ = config.startupEnabled;
+    wallpaperIntervalMinutes_ = config.wallpaperIntervalMinutes;
+    allowMultipleWallpaperCells_ = config.allowMultipleWallpaperCells;
+    previewImages_ = config.previewImages;
     configAppearanceMask_ = config.appearanceMask;
     borderStart_ = config.borderStart;
     borderEnd_ = config.borderEnd;
@@ -685,6 +717,9 @@ bool LayoutStore::WriteConfigTo(const std::wstring& root, std::wstring& error) c
     config.borderEnd = borderEnd_;
     config.backgroundTransparency = backgroundTransparency_;
     config.startupEnabled = startupEnabled_;
+    config.wallpaperIntervalMinutes = wallpaperIntervalMinutes_;
+    config.allowMultipleWallpaperCells = allowMultipleWallpaperCells_;
+    config.previewImages = previewImages_;
     return WriteConfig(configPath_, config, error);
 }
 
@@ -922,7 +957,7 @@ std::wstring LayoutStore::NewId() {
 bool LayoutStore::IsValidName(const std::wstring& name) {
     if (name.empty() || name == L"." || name == L"..") return false;
     for (wchar_t c : name) {
-        if (c == L'<' || c == L'>' || c == L':' || c == L'"' || c == L'/' || c == L'\\' || c == L'|' || c == L'?' || c < 0x20) return false;
+        if (c == L'<' || c == L'>' || c == L':' || c == L'"' || c == L'/' || c == L'\\' || c == L'|' || c == L'?' || c == L'*' || c < 0x20) return false;
     }
     return true;
 }
@@ -1049,6 +1084,8 @@ bool LayoutStore::Load() {
             cell.viewMode = ParseViewMode(value.GetString(L"viewMode"));
             cell.sortMode = ParseSortMode(value.GetString(L"sortMode"));
             cell.sortAscending = value.GetBool(L"sortAscending", true);
+            cell.wallpaper = value.GetBool(L"wallpaper", false);
+            cell.wallpaperMode = ParseWallpaperMode(value.GetString(L"wallpaperMode"));
             cell.sidebarWidth = value.GetInt(L"sidebarWidth", 0);
             cell.rect.left = value.GetInt(L"x");
             cell.rect.top = value.GetInt(L"y");
@@ -1111,6 +1148,8 @@ bool LayoutStore::SaveTo(const std::wstring& path) const {
         value.object[L"viewMode"] = Json::String(ViewModeKey(cell.viewMode));
         value.object[L"sortMode"] = Json::String(SortModeKey(cell.sortMode));
         value.object[L"sortAscending"] = Json::Bool(cell.sortAscending);
+        value.object[L"wallpaper"] = Json::Bool(cell.wallpaper);
+        value.object[L"wallpaperMode"] = Json::String(WallpaperModeKey(cell.wallpaperMode));
         if (cell.sidebarWidth > 0) value.object[L"sidebarWidth"] = Json::Number(cell.sidebarWidth);
         array.array.push_back(std::move(value));
     }
